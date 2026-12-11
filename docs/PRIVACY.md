@@ -12,42 +12,35 @@
 
 一句话：**展示仓保留姓名 + 邮箱用于联系；项目仓不出现任何可定位到个人或真实网络/凭据的字面量。**
 
-## 二、禁止字面量清单
+## 二、仓库里只用占位符
 
-由 `tools/check_privacy.py`（本仓）与 maixcam 的 `tools/check_no_secrets.py` 在 CI 中门住：
-
-| 类别 | 字面量 | 说明 |
+| 类别 | 公开示例 | 处理方式 |
 |---|---|---|
-| 学号 | `182311123` | 任何形式都不得进入项目仓 |
-| 真实 SSID | `205-03` | 早期 CSDN 迁移文档/`.ino` 残留；已改为 `<YOUR_WIFI_SSID>` / `secrets.h` |
-| 个人邮箱 | `1794194885@qq.com` | 仅展示仓白名单允许 |
-| 真实口令 | Wi-Fi 密码、AUTH_TOKEN 明文 | 一律 `secrets.h` / 环境变量，仓库只留 `secrets.example.h` |
-| 本地凭据文件 | `secrets.h`、`.env` | 必须被 `.gitignore` 忽略，不得提交 |
+| 学号 | `<YOUR_STUDENT_ID>` | 真实学号不得进入项目仓库 |
+| 真实 SSID | `<YOUR_WIFI_SSID>` | 固件从本地 `secrets.h` 读取 |
+| 个人邮箱 | `<YOUR_PERSONAL_EMAIL>` | 展示仓可保留公开求职邮箱 |
+| Wi-Fi 密码 / token | `<YOUR_WIFI_PASSWORD>` / `<YOUR_AUTH_TOKEN>` | 从本地凭据文件或环境变量读取 |
 
-> **例外（白名单）**：上述字面量允许出现在**策略与校验文件自身**
-> （`docs/PRIVACY.md`、`tools/check_privacy.py`、`tools/check_no_secrets.py`），
-> 因为它们正是用来检测这些串的；也允许出现在展示仓的联系方式段落。
+策略、检查脚本和测试也适用，不为它们豁免。测试只使用虚构数据。
 
 ## 三、校验与防护
 
-1. `python3 tools/check_privacy.py`（本仓，零第三方依赖，接入 `ros-ci.yml` 零耗时阶段）：
-   扫描项目仓全部文本文件，命中禁止串即失败并列出文件与行号。
-2. `python3 tools/check_no_secrets.py`（maixcam）：额外校验固件 `#include "secrets.h"`、
-   服务端 token 来自环境变量、`secrets.h` 被忽略。
-3. **GitHub Secret Scanning**：5 个公开仓库全部开启（public repo 免费），
-   推送时自动拦截常见 token 形态；仓库 Settings → Security 可查看。
-4. **gitleaks**：各仓 CI 可选步骤扫描历史提交中的凭据；本轮以 1/2/3 为主，
-   gitleaks 作为后续增强，不阻塞。
+- CI 扫描 Git 已跟踪及未忽略的 UTF-8 文件，用字段结构识别内嵌配置，
+  并拒绝未被忽略或已跟踪的 `secrets.h`、`.env`。输出只包含文件、行号和类别。
+- 结构规则不能识别散落在任意文字中的个人值，也不扫描二进制、子模块内部、
+  忽略的本地文件或历史提交。对已知值，用仓库外的 UTF-8 名单补做精确扫描；
+  一行一个值，不把名单传给 CI，也不把值写进命令行。
+- 可另行启用 GitHub Secret Scanning 等凭据扫描。清理当前文件不等于清理历史。
 
-## 四、验收
+## 四、运行检查
 
 ```bash
-# 在项目仓（排除展示仓邮箱）中不应有命中
-grep -RIn "182311123\|205-03\|1794194885" \
-  --exclude-dir=.git --exclude=PRIVACY.md --exclude=check_privacy.py \
-  --exclude=check_no_secrets.py .
-# 展示仓邮箱属白名单，允许出现在 profile README 与主页的联系段落
+python3 tools/check_privacy.py
+python3 tools/check_privacy.py --denylist /path/outside/repo/private-denylist.txt
+python3 -m unittest discover -s tests -p test_privacy_scan.py
 ```
+
+MaixCAM 仓库使用 `tools/check_no_secrets.py`，同样支持 `--denylist`。
 
 ## 五、历史处置记录
 

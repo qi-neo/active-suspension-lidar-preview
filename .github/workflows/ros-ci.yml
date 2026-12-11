@@ -78,6 +78,7 @@ jobs:
         run: |
           python3 tools/check_facts.py
           python3 tools/check_privacy.py
+          python3 -m unittest discover -s tests -p test_privacy_scan.py
           python3 tools/check_hardware_deliverables.py
           python3 tools/check_realtime.py
 
