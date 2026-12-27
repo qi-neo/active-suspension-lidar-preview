@@ -39,17 +39,22 @@ public:
     // 非阻塞提交四轮目标高度（mm，顺序 左前/右前/左后/右后）
     virtual void submit(const std::array<int, kWheelCount>& cmd) = 0;
 
-    // 请求硬件急停。异步实现里它是**优先**路径：会比排队中的普通命令先发。
+    // 模式与目标共用同一条串口写路径。同步返回写入结果，异步返回是否入队。
+    virtual bool submit_mode(suspension_preview_v2::SuspensionMode mode) = 0;
+
+    // 请求急停并撤销排队中的普通指令。同一轮内成功后不重复发送。
     virtual void request_emergency_stop() = 0;
 
-    // 硬件急停是否已经成功送达（失败会由实现自己重试）
+    // 仅在状态机接受复位后调用。不能取消仍在重试的急停。
+    virtual void reset_after_recovery() = 0;
+
+    // 仅表示本轮驱动写入成功，不代表执行器已物理停机。
     virtual bool emergency_stop_delivered() const = 0;
 
     // true = 异步通道（submit 只投递，真正写入与重试在后台线程）
     virtual bool is_async() const = 0;
 
-    // 等待队列清空（含急停请求被处理）。超时返回 false。
-    // 状态跃迁（回中/急停）与退出前要调用它，确认关键指令真的出去了
+    // 等待排队、重试及正在执行的写操作结束。超时返回 false。
     virtual bool flush(double timeout_s) = 0;
 
     virtual CommandSinkStats stats() const = 0;

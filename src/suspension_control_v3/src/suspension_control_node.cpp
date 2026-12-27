@@ -100,7 +100,7 @@ public:
                 if (loop_->request_reset()) {
                     RCLCPP_INFO(get_logger(), "控制回路已复位");
                 } else {
-                    RCLCPP_WARN(get_logger(), "复位被拒绝（急停仍处于锁存状态）");
+                    RCLCPP_WARN(get_logger(), "复位被拒绝（急停仍锁存或尚未写入驱动）");
                 }
             });
 

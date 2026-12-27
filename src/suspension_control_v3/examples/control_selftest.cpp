@@ -40,6 +40,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <future>
 #include <memory>
 #include <thread>
 #include <cstdint>
@@ -601,6 +602,8 @@ void test_zero_calibration() {
 
     // 复位后标定基准清零
     fx.loop.request_estop("test");
+    fx.advance(0.005);
+    check(fx.loop.status().state == ControlState::kEmergency, "先执行急停，再复位标定");
     fx.loop.clear_estop();
     check(fx.loop.request_reset(), "复位应成功");
     check(fx.loop.status().calibration_samples == 0, "复位后标定样本应清零");
@@ -3592,6 +3595,123 @@ private:
     std::string err_;
 };
 
+// 一个由测试显式放行的写操作，避免靠 sleep 猜测后台线程是否已取走目标。
+class GatedDriver : public AsyncProbeDriver {
+public:
+    bool set_target_height(const std::array<int, 4>& value) override {
+        if (first_) {
+            first_ = false;
+            entered.set_value();
+            release.get_future().wait();
+            return false;
+        }
+        return AsyncProbeDriver::set_target_height(value);
+    }
+    bool set_mode(suspension_preview_v2::SuspensionMode mode) override {
+        ++mode_calls;
+        return mode == suspension_preview_v2::SuspensionMode::Emergency;
+    }
+
+    std::promise<void> entered, release;
+    std::atomic<int> mode_calls{0};
+private:
+    bool first_{true};
+};
+
+void test_command_recovery() {
+    section("44. 重复急停、在途写入、失败退出");
+    using namespace std::chrono_literals;
+    using Mode = suspension_preview_v2::SuspensionMode;
+    for (bool async : {false, true}) {
+        LoopFixture fx;
+        auto drv = std::make_shared<AsyncProbeDriver>();
+        drv->connect();
+        auto sink = async ? make_async_command_sink(drv, 0.005) : make_direct_command_sink(drv);
+        fx.loop.set_driver(drv);
+        fx.loop.set_command_sink(sink);
+        for (int cycle = 1; cycle <= 2; ++cycle) {
+            fx.advance(3.0);
+            check(fx.loop.status().state == ControlState::kBalancing, "每轮都应能进入闭环");
+            fx.loop.request_estop("test");
+            fx.advance(0.2);
+            check(fx.loop.status().state == ControlState::kEmergency, "每轮都应进入急停");
+            check(sink->flush(2.0) && drv->estop_calls == cycle, "每轮恰好成功写一次急停");
+            check(!fx.loop.request_reset() && sink->emergency_stop_delivered(),
+                  "未解除锁存时复位不能清除送达状态");
+            fx.loop.clear_estop();
+            check(fx.loop.request_reset() && !sink->emergency_stop_delivered(),
+                  "复位后重新武装急停");
+        }
+        drv->estop_fail = true;
+        fx.loop.request_estop("lost link");
+        fx.loop.clear_estop();
+        check(!fx.loop.request_reset(), "同一拍内的复位不能吞掉急停请求");
+        fx.advance(0.02);
+        fx.loop.clear_estop();
+        check(!fx.loop.request_reset(), "仍在重试的急停不能被复位取消");
+        drv->estop_fail = false;
+        fx.advance(0.2);
+        check(sink->flush(2.0) && fx.loop.request_reset(), "急停补发成功后可复位");
+    }
+
+    {
+        auto drv = std::make_shared<GatedDriver>();
+        auto sink = make_async_command_sink(drv);
+        sink->submit({5, 5, 5, 5});
+        check(drv->entered.get_future().wait_for(2s) == std::future_status::ready,
+              "驱动已进入写操作");
+        check(!sink->flush(0.005), "写操作未完成时 flush 必须超时");
+        sink->submit({8, 8, 8, 8});
+        sink->submit_mode(Mode::Balancing);
+        sink->request_emergency_stop();
+        sink->submit_mode(Mode::Emergency);
+        sink->submit({0, 0, 0, 0});
+        sink->submit({9, 9, 9, 9});
+        check(!sink->submit_mode(Mode::Balancing) && drv->mode_calls == 0,
+              "急停期间不接受普通模式，串口写不得并行");
+        drv->release.set_value();
+        check(sink->flush(2.0), "急停、模式和回中都应完成");
+        check(drv->estop_calls == 1 && drv->mode_calls == 1 && drv->calls == 1 &&
+                  drv->last == std::array<int, 4>{},
+              "不得恢复急停前的排队目标、失败重试或急停后的非零目标");
+    }
+    {
+        LoopFixture fx(true);
+        fx.driver->send_fail_ = true;
+        fx.advance(0.005);
+        const int calls = fx.driver->cmd_calls_;
+        fx.driver->send_fail_ = false;
+        fx.advance(0.005);
+        check(calls > 0 && fx.driver->cmd_calls_ > calls, "强制回中失败后同值也要重试");
+    }
+    {
+        auto drv = std::make_shared<AsyncProbeDriver>();
+        auto sink = make_async_command_sink(drv, 5.0);
+        drv->fail = true;
+        sink->submit({1, 1, 1, 1});
+        for (int i = 0; i < 1000 && !sink->stats().failed; ++i) std::this_thread::sleep_for(1ms);
+        check(sink->stats().failed > 0, "普通指令已失败并等待重试");
+        sink->request_emergency_stop();
+        check(sink->flush(1.0) && drv->estop_calls == 1, "急停应打断普通指令的退避等待");
+        sink->reset_after_recovery();
+        drv->fail = false;
+        sink->submit({2, 2, 2, 2});
+        check(sink->flush(1.0) && drv->last[0] == 2, "复位后可恢复非零目标");
+    }
+    for (bool stop : {false, true}) {
+        auto drv = std::make_shared<AsyncProbeDriver>();
+        drv->fail = drv->estop_fail = true;
+        auto sink = make_async_command_sink(drv, 5.0);
+        if (stop) sink->request_emergency_stop();
+        else sink->submit({1, 1, 1, 1});
+        check(!sink->flush(0.01), "失败待重试时不得报告成功");
+        auto done = std::async(std::launch::async, [s = std::move(sink)]() mutable { s.reset(); });
+        check(done.wait_for(3s) == std::future_status::ready, "持续失败时析构应中断重试等待");
+        drv->fail = drv->estop_fail = false;  // 即使回归失败，也让测试可以退出
+        done.get();
+    }
+}
+
 void test_async_command_sink() {
     section("41. 异步命令通道：不阻塞 / 合并 / 重试 / 急停优先");
     auto drv = std::make_shared<AsyncProbeDriver>();
@@ -3662,7 +3782,8 @@ void test_loop_nonblocking_downlink() {
     lp.require_driver = false;
     SuspensionControlLoop loop(lp, ValidatorParams{}, StateMachineParams{}, ControlParams{});
     loop.set_driver(drv);
-    loop.set_command_sink(make_async_command_sink(drv, 0.005));
+    auto sink = make_async_command_sink(drv, 0.005);
+    loop.set_command_sink(sink);
 
     drv->block_ms = 20;  // 每次写阻塞 20 ms（远大于 5 ms 控制周期）
     const auto wall0 = std::chrono::steady_clock::now();
@@ -3681,6 +3802,8 @@ void test_loop_nonblocking_downlink() {
             .count();
     check(wall_ms < 1000.0, "异步通道下 600 拍不应被 20 ms/次的串口写拖住");
     check(loop.status().command_sink_async, "状态应标记为异步通道");
+    check(sink->flush(2.0), "等待模拟驱动完成最后一次写入");
+    loop.step(t, 0.005);  // 刷新统计，不能假设后台线程已在 600 拍仿真内跑完
     check(loop.status().command_last_sent_age_ms >= 0.0, "通道应有成功写入记录");
     std::printf("  600 拍耗时 %.1f ms（驱动每次写阻塞 20 ms），已发 %zu 条\n", wall_ms,
                 loop.status().commands_sent);
@@ -3788,6 +3911,7 @@ int main() {
     test_async_command_sink();
     test_loop_nonblocking_downlink();
     test_realtime_setup();
+    test_command_recovery();
 
     std::printf("\n----------------------------------------\n");
     std::printf("检查项 %d，失败 %d -> %s\n", g_checks, g_failed,

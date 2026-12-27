@@ -196,7 +196,7 @@ public:
                           const ControlParams& control_params);
 
     // 注入作动器驱动；传 nullptr 表示只计算不下发。
-    // 未显式设置命令通道时，会自动套一个同步通道（行为与旧版一致）
+    // 更换驱动时重建默认同步通道，若需异步通道请在此后再注入。
     void set_driver(std::shared_ptr<suspension_preview_v2::ISuspensionDriver> driver);
 
     // 注入命令通道。节点应传异步通道，把串口写从 200 Hz 控制线程里挪走；
@@ -295,7 +295,9 @@ private:
 
     // 硬件急停的送达状态：成功后再不重复下发；首次失败则按 10 Hz 重试直到成功。
     // 只在状态跃迁那一拍调一次的话，一次串口写失败就意味着永远不再急停
-    bool estop_sent_ok_{false};
+    bool estop_pending_tick_{false};
+    bool estop_attempted_{false};
+    bool retry_command_{false};
     double last_estop_attempt_sec_{-1.0e9};
 
     // 车速：保存最后一次有效读数及其时刻，过期判定在 step() 里做

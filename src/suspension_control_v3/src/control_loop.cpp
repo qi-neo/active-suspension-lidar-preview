@@ -33,14 +33,17 @@ SuspensionControlLoop::SuspensionControlLoop(const ControlLoopParams& params,
 
 void SuspensionControlLoop::set_driver(
     std::shared_ptr<suspension_preview_v2::ISuspensionDriver> driver) {
+    if (driver_ == driver) return;
     driver_ = std::move(driver);
-    mode_pushed_ = false;
-    // 没显式注入通道时退化成同步写：与旧版行为完全一致
-    if (!sink_) sink_ = make_direct_command_sink(driver_);
+    set_command_sink(driver_ ? make_direct_command_sink(driver_) : nullptr);
 }
 
 void SuspensionControlLoop::set_command_sink(std::shared_ptr<ICommandSink> sink) {
     sink_ = std::move(sink);
+    last_sink_sent_ = last_sink_failed_ = 0;
+    mode_pushed_ = false;
+    estop_attempted_ = false;
+    retry_command_ = true;
 }
 
 ValidationResult SuspensionControlLoop::submit_profile(
@@ -221,7 +224,7 @@ void SuspensionControlLoop::apply_command(
     // 去重比较的基准必须是"已经成功送达的值"，而不是"上一次想发的值"：
     // 先更新后发送的话，串口写失败一次就会被下一拍的"没变化"判据吞掉，
     // 作动器永远收不到这条指令，除了 driver_errors 看不出任何异常。
-    if (!force && next == last_command_) return;
+    if (!force && !retry_command_ && next == last_command_) return;
 
     if (!params_.enable_driver || !sink_) {
         // 纯软件/未接驱动器：没有"送达"概念，直接记账
@@ -230,12 +233,13 @@ void SuspensionControlLoop::apply_command(
     }
 
     sink_->submit(next);
+    retry_command_ = false;
 
     if (sink_->is_async()) {
         // 异步通道：去重基准是"已投递"。真正写入与失败重试在后台线程，
         // 送达情况通过 status_.command_* 与 command_last_sent_age_ms 观察
         last_command_ = next;
-        if (force) sink_->flush(0.05);  // 状态跃迁：确认关键指令真的出去了
+        // 状态跃迁也不能在控制线程等待串口，重试及急停优先级由通道负责。
         return;
     }
 
@@ -245,6 +249,8 @@ void SuspensionControlLoop::apply_command(
     if (st.sent > last_sink_sent_) {
         last_sink_sent_ = st.sent;
         last_command_ = next;
+    } else {
+        retry_command_ = true;  // 强制回中失败时，即使旧指令也是零，下一拍仍须重试
     }
 }
 
@@ -369,6 +375,7 @@ const ControlLoopStatus& SuspensionControlLoop::step(double now_sec, double dt) 
     }
 
     const StateMachineOutput sm = state_machine_->tick(in, step_dt);
+    estop_pending_tick_ = false;
 
     // 状态跃迁要在覆盖 status_ 之前捕获：回中/急停进入时要强制下发一次，
     // 否则去重会吞掉与 last_command_ 相同的回中指令
@@ -380,38 +387,24 @@ const ControlLoopStatus& SuspensionControlLoop::step(double now_sec, double dt) 
     status_.hold_output = sm.hold_output;
     status_.output_zero = sm.output_zero;
 
-    // ---- 模式变化时下发一次 ----
-    if (params_.enable_driver && driver_) {
-        if (!mode_pushed_ || sm.mode != last_mode_) {
-            if (driver_->set_mode(sm.mode)) {
-                last_mode_ = sm.mode;
-                mode_pushed_ = true;
-            }
-        }
-    }
-
-    // ---- 硬件急停：直到送达为止 ----
-    // 只下发目标高度 0 是不够的：那是位置伺服指令，作动器按自身速度慢慢走回零位；
-    // 硬件急停是毫秒级的切断使能/泄压，两者安全等级不同，不能互相替代。
-    //
-    // 但"只在跃迁那一拍调用一次"是错的：串口写失败一次（丢帧、忙、线被拔）
-    // 就再也不会重试，系统会停在"以为已经急停"的状态里。现在的语义是：
-    // 成功后不再重复（符合"一次触发即保持"），失败则按 10 Hz 重试直到成功。
-    if (sm.state == ControlState::kEmergency) {
-        const bool retry_due = (now_sec - last_estop_attempt_sec_) >= 0.1;
-        if (!estop_sent_ok_ && params_.enable_driver && sink_) {
-            // 通道可能在上两次轮询之间已经送达，先同步一次状态
-            if (sink_->emergency_stop_delivered()) {
-                estop_sent_ok_ = true;
-            } else if (retry_due) {
-                last_estop_attempt_sec_ = now_sec;
+    // 先锁存急停，撤销旧目标。同步驱动失败后按 10 Hz 重试，异步由后台重试。
+    // 同一轮内是否成功由命令通道统一记录，复位成功后才开启下一轮。
+    if (params_.enable_driver && sink_) {
+        if (sm.state == ControlState::kEmergency) {
+            const double elapsed = now_sec - last_estop_attempt_sec_;
+            if (!estop_attempted_ ||
+                (!sink_->is_async() && (elapsed >= 0.1 || elapsed < 0.0) &&
+                 !sink_->emergency_stop_delivered())) {
                 sink_->request_emergency_stop();
+                estop_attempted_ = true;
+                last_estop_attempt_sec_ = now_sec;
             }
         }
-    } else {
-        // 离开急停后重新武装：下次进 Emergency 需要重新下发一次
-        estop_sent_ok_ = false;
-        last_estop_attempt_sec_ = -1.0e9;
+        // 模式、急停、目标必须串行写入，否则并发访问串口和帧序号会产生竞争。
+        if ((!mode_pushed_ || sm.mode != last_mode_) && sink_->submit_mode(sm.mode)) {
+            last_mode_ = sm.mode;
+            mode_pushed_ = true;
+        }
     }
 
     // ---- 零位标定：只在 Calibrating 阶段、姿态可信时累计 ----
@@ -543,16 +536,24 @@ const ControlLoopStatus& SuspensionControlLoop::step(double now_sec, double dt) 
 }
 
 void SuspensionControlLoop::request_estop(const char* reason) {
+    estop_pending_tick_ = true;
     state_machine_->request_estop(reason);
 }
 
 void SuspensionControlLoop::clear_estop() {
-    state_machine_->clear_estop();
+    // 两次 ROS 回调可能落在同一个控制周期内，至少先执行一拍急停。
+    if (!estop_pending_tick_) state_machine_->clear_estop();
 }
 
 bool SuspensionControlLoop::request_reset() {
+    // 复位不能越过尚未成功写入的急停；保持重试，链路恢复后由操作者重新复位。
+    if (estop_attempted_ && sink_ && !sink_->emergency_stop_delivered()) return false;
     const bool ok = state_machine_->request_reset();
     if (ok) {
+        if (sink_) sink_->reset_after_recovery();
+        estop_attempted_ = false;
+        retry_command_ = true;
+        new_profile_valid_ = new_profile_rejected_ = false;
         validator_->reset();
         controller_->reset();
         attitude_.valid = false;
