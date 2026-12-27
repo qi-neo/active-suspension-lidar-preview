@@ -36,7 +36,7 @@ RoadProfileValidator::RoadProfileValidator(const ValidatorParams& params) : para
 void RoadProfileValidator::reset() {
     accepted_ = suspension_preview_v2::RoadProfileFrame{};
     has_accepted_ = false;
-    accepted_at_sec_ = 0.0;
+    accepted_quality_ = 0;
     accepted_count_ = 0;
     rejected_count_ = 0;
     last_reason_ = RejectReason::kNone;
@@ -97,7 +97,7 @@ ValidationResult RoadProfileValidator::validate(
     // 通过
     accepted_ = frame;
     has_accepted_ = true;
-    accepted_at_sec_ = now_sec;
+    accepted_quality_ = r.quality;
     ++accepted_count_;
     last_reason_ = RejectReason::kNone;
     r.ok = true;

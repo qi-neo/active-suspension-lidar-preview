@@ -3793,6 +3793,44 @@ void test_input_freshness() {
           "降级去抖期间也不可使用过期剖面做前馈");
 }
 
+void test_fusion_cache() {
+    section("46. 融合结果复用与失效");
+    TemporalProfileFuser f;
+    auto older = make_frame(1.0, 0.01, 0.01);
+    auto newer = make_frame(1.125, 0.01, 0.0);
+    f.push(older);
+    f.push(newer);
+    RoadProfileFrame out, again;
+    check(f.fuse(1.125, true, 1.0, out) && f.last_used_frames() == 2,
+          "两帧融合应使用两份数据");
+    const double dispersion = f.last_mean_dispersion_mm();
+    check(f.fuse(1.25, true, 1.0, again) && again.left.height == out.left.height &&
+              again.right.valid == out.right.valid && f.last_mean_dispersion_mm() == dispersion,
+          "位移相同时复用结果和诊断");
+    f.fuse(1.25, true, 2.0, again);
+    check(again.left.height[0] != out.left.height[0], "车速变化必须重新对齐");
+    f.params().max_dispersion_m = 0.001;
+    f.fuse(1.25, true, 2.0, again);
+    check(f.last_low_confidence_cells() > 0 && again.left.valid[0] == kInvalid,
+          "只修改离散度阈值也要重算");
+    f.fuse(1.375, true, 2.0, again);
+    check(f.last_used_frames() == 1 && f.last_low_confidence_cells() == 0 &&
+              again.left.height == newer.left.height, "旧帧过期后恢复直通");
+    f.params().max_dispersion_m = 0.03;
+    f.push(make_frame(1.375, 0.0, 0.02));
+    f.fuse(1.375, true, 2.0, again);
+    check(f.last_used_frames() == 2 && again.stamp_sec == 1.375, "新帧到达必须刷新缓存");
+    auto shifted = make_frame(1.4);
+    shifted.spacing = 0.055f;
+    f.push(shifted);
+    f.fuse(1.4, true, 2.0, again);
+    check(f.last_used_frames() == 1 && again.spacing == shifted.spacing,
+          "格数相同但间距不同的轮迹不能按同一坐标融合");
+    f.reset();
+    check(!f.fuse_view(2.0, true, 2.0) && f.last_used_frames() == 0,
+          "复位清除融合结果与诊断");
+}
+
 void test_async_command_sink() {
     section("41. 异步命令通道：不阻塞 / 合并 / 重试 / 急停优先");
     auto drv = std::make_shared<AsyncProbeDriver>();
@@ -3994,6 +4032,7 @@ int main() {
     test_realtime_setup();
     test_command_recovery();
     test_input_freshness();
+    test_fusion_cache();
 
     std::printf("\n----------------------------------------\n");
     std::printf("检查项 %d，失败 %d -> %s\n", g_checks, g_failed,

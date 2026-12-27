@@ -21,17 +21,14 @@ inline bool sample_lane(const suspension_preview_v2::LaneProfile& lane,
     if (lane.empty() || lane.valid.size() != lane.size() || !(spacing > 0.0)) return false;
 
     const long cells = static_cast<long>(lane.size());
-    const double raw_pos = lookahead_m / spacing;
-    if (!std::isfinite(raw_pos)) return false;
-    // 插值区间外走最近有效格回退。先限制范围，防止异常车速导致浮点转 long 越界。
-    const double pos = std::clamp(raw_pos, -1.0, static_cast<double>(cells));
+    const double pos = lookahead_m / spacing;
 
     // 1) 括号格线性插值。路面高程在格间连续变化是合理假设；直接取最近格
     //    等于把 5 cm 量化引进前馈，车辆前进时形成台阶式的行程指令。
     //    插值要求两侧都有效，缺一侧就退化到第 2 步
-    const long lo = static_cast<long>(std::floor(pos));
-    const long hi = lo + 1;
-    if (lo >= 0 && hi < cells) {
+    if (pos >= 0.0 && pos < static_cast<double>(cells - 1)) {
+        const long lo = static_cast<long>(pos);  // 范围内为非负数，截断即向下取整
+        const long hi = lo + 1;
         const auto usable = [&lane](long i) {
             return lane.valid[static_cast<std::size_t>(i)] !=
                        suspension_preview_v2::kInvalid &&
@@ -48,8 +45,9 @@ inline bool sample_lane(const suspension_preview_v2::LaneProfile& lane,
     }
 
     // 2) 从目标格向两侧找最近的有效格，越远越说明前馈不可信
-    long idx = static_cast<long>(std::lround(pos));
-    idx = std::clamp(idx, 0L, cells - 1);
+    if (!std::isfinite(pos)) return false;
+    // 先限制范围，避免异常车速让浮点转 long 越界。
+    const long idx = std::lround(std::clamp(pos, 0.0, static_cast<double>(cells - 1)));
     for (long offset = 0; offset < cells; ++offset) {
         const long probe[2] = {idx - offset, idx + offset};
         for (const long p : probe) {

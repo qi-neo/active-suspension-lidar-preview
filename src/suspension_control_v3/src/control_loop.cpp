@@ -296,13 +296,12 @@ const ControlLoopStatus& SuspensionControlLoop::step(double now_sec, double dt) 
     // ---- 组装状态机输入 ----
     // 质量分取"手上这帧可用数据"的，而不是最近一次校验结果：
     // 单帧被拒不代表当前数据变差，否则会因一帧坏数据误判为不健康
-    suspension_preview_v2::RoadProfileFrame held;
-    const bool has_held = validator_->latest(held);
+    const bool has_held = validator_->accepted_count() != 0;
 
     // 剖面帧龄：当前拍与所使用剖面采集时刻的差。负值（时钟跳变）按 0 计。
     // 两个用途：填入 ControlInput 做前馈取样的运动补偿；上报供联调观察
     const double profile_age_s =
-        has_held ? std::max(0.0, now_sec - held.stamp_sec) : 0.0;
+        has_held ? std::max(0.0, now_sec - validator_->accepted_stamp_sec()) : 0.0;
     status_.profile_age_ms = profile_age_s * 1000.0;
 
     // 车速过期判定用控制环时钟（now_sec），不用数据到达时刻。
@@ -359,10 +358,11 @@ const ControlLoopStatus& SuspensionControlLoop::step(double now_sec, double dt) 
     // 无车速时融合器自动退化为直通最新帧（位置无法对齐，混融比不融更坏）
     // 降级有去抖时间，但过期剖面必须从本拍起停止参与前馈。
     const bool profile_fresh = validator_->fresh(now_sec);
-    const bool has_fused = profile_fresh && fuser_.fuse(now_sec, speed_ok, status_.speed_mps, fused_);
-    status_.fused_frames = has_fused ? fuser_.last_used_frames() : 0;
-    status_.low_confidence_cells = has_fused ? fuser_.last_low_confidence_cells() : 0;
-    status_.mean_dispersion_mm = has_fused ? fuser_.last_mean_dispersion_mm() : 0;
+    const auto* profile = profile_fresh
+        ? fuser_.fuse_view(now_sec, speed_ok, status_.speed_mps) : nullptr;
+    status_.fused_frames = profile ? fuser_.last_used_frames() : 0;
+    status_.low_confidence_cells = profile ? fuser_.last_low_confidence_cells() : 0;
+    status_.mean_dispersion_mm = profile ? fuser_.last_mean_dispersion_mm() : 0;
 
     // 作动器位置反馈：有反馈才能判堵转，也才能让 sync_reference 用实际位置
     update_actuator_feedback(now_sec);
@@ -371,7 +371,7 @@ const ControlLoopStatus& SuspensionControlLoop::step(double now_sec, double dt) 
     in.profile_valid = new_profile_valid_;
     in.profile_rejected = new_profile_rejected_;
     in.profile_fresh = profile_fresh;
-    in.profile_quality = has_held ? held.quality() : 0;
+    in.profile_quality = validator_->accepted_quality();
     in.min_quality = validator_->params().min_quality;
     new_profile_valid_ = false;
     new_profile_rejected_ = false;
@@ -537,7 +537,7 @@ const ControlLoopStatus& SuspensionControlLoop::step(double now_sec, double dt) 
     // 喂给控制器的是融合帧（多帧降噪 + 兜住单帧局部失效），而不是原始帧。
     // 融合帧携带最新帧的时间戳，控制器的帧龄补偿照旧只补这一份，
     // 与融合器内部的位置对齐不重不漏
-    ci.profile = has_fused ? &fused_ : nullptr;
+    ci.profile = profile;
 
     // 语义预瞄：把最新一包障碍物交给控制器（指针只在本次 compute 期间有效，
     // 控制器不会留存）。未订阅时 has_obstacles 为假，控制器整段跳过

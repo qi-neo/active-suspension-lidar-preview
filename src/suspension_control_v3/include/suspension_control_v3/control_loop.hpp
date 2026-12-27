@@ -264,10 +264,8 @@ private:
     // driver_errors 仍然是"驱动器层面出过多少次错"，不因引入异步通道而改变）
     std::uint64_t last_sink_failed_{0};
 
-    // 多帧融合器与融合输出帧。fused_ 是成员而不是每拍局部量：
-    // 200 Hz 下每拍重新分配两个 100 格的 vector 没有意义
+    // 融合器持有输出，控制器只在本拍读取。
     TemporalProfileFuser fuser_;
-    suspension_preview_v2::RoadProfileFrame fused_;
 
     // 语义预瞄：最新一包前方障碍物。has_obstacles_ 区分"未订阅"与
     // "订阅了但视野内无障碍"——两者的控制器行为都一样（跳过语义分支），

@@ -23,7 +23,6 @@
 #include <array>
 #include <cstddef>
 #include <deque>
-#include <vector>
 
 #include "suspension_control_v3/profile_sampling.hpp"
 #include "suspension_control_v3/types.hpp"
@@ -48,7 +47,10 @@ public:
         clamp_params();
     }
 
-    void reset() { buf_.clear(); }
+    void reset() {
+        buf_.clear();
+        clear_result();
+    }
 
     // 控制回路在校验通过后调用。缓冲按 frames 上限滚动
     void push(const suspension_preview_v2::RoadProfileFrame& frame);
@@ -58,6 +60,10 @@ public:
     // （与控制器用同一个来源）。返回 false 表示缓冲为空
     bool fuse(double now_sec, bool has_speed, double speed_mps,
               suspension_preview_v2::RoadProfileFrame& out);
+
+    // 零拷贝接口，指针仅在下次 push / reset / fuse / fuse_view 前有效。
+    const suspension_preview_v2::RoadProfileFrame* fuse_view(
+        double now_sec, bool has_speed, double speed_mps);
 
     const Params& params() const { return params_; }
     Params& params() { return params_; }
@@ -73,18 +79,25 @@ public:
     static constexpr std::size_t kMaxFrames = 8;
 
 private:
-    struct Entry {
-        double stamp_sec{0.0};
-        suspension_preview_v2::RoadProfileFrame frame;
-    };
-
     void clamp_params() {
         params_.frames = std::clamp<std::size_t>(params_.frames, 1, kMaxFrames);
     }
 
-    Params params_;
-    std::deque<Entry> buf_;
+    void clear_result() {
+        last_used_frames_ = 0;
+        last_low_confidence_ = 0;
+        last_mean_dispersion_mm_ = 0.0;
+        cache_valid_ = false;
+    }
 
+    Params params_;
+    std::deque<suspension_preview_v2::RoadProfileFrame> buf_;
+
+    suspension_preview_v2::RoadProfileFrame fused_;
+    bool cache_valid_{false};
+    std::array<std::size_t, kMaxFrames> cached_indices_{};
+    std::array<double, kMaxFrames> cached_shift_{};
+    double cached_dispersion_limit_{0.0};
     std::size_t last_used_frames_{0};
     std::size_t last_low_confidence_{0};
     double last_mean_dispersion_mm_{0.0};
