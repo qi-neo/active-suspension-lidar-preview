@@ -188,6 +188,7 @@ if(BUILD_TESTING)
   add_test(NAME height_calib_selftest COMMAND height_calib_selftest)
   add_test(NAME calibration_tool_selftest COMMAND calibration_tool --selftest)
   add_test(NAME p0_link_selftest COMMAND p0_link_selftest)
+  set_tests_properties(p0_link_selftest PROPERTIES TIMEOUT 15)
 endif()
 
 # 安装

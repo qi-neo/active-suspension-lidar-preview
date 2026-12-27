@@ -8,6 +8,7 @@
 
 用法：python3 tools/check_counts.py   （在仓库根目录执行）
 """
+import argparse
 import json
 import re
 import sys
@@ -20,12 +21,22 @@ FORBIDDEN = (
     r"\b1181\b", r"\b1108\b", r"\b708\b", r"\b617\b", r"\b410\b",
     r"\b454\b", r"\b265\b", r"\b135\s*项", r"\b63\s*项", r"共\s*\d+\s*项",
 )
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--control-log", type=Path, help="核对 v3 实际运行的自检总数")
+args = parser.parse_args()
 errors = []
 
 data = json.loads((ROOT / "docs/selftest-counts.json").read_text(encoding="utf-8"))
 expected = sorted(data["checks"].values())
 if sum(expected) != data.get("total"):
     errors.append(f"counts.json 的 total={data.get('total')} 与分项之和 {sum(expected)} 不一致")
+
+if args.control_log is not None:
+    log = args.control_log.read_text(encoding="utf-8")
+    ran = re.findall(r"检查项 (\d+)，失败 (\d+)", log)
+    declared = data["checks"]["suspension_control_v3/control_selftest"]
+    if ran != [(str(declared), "0")]:
+        errors.append(f"v3 自检日志与清单不符，期望 {declared} 项且无失败，实际 {ran}")
 
 ci_path = ROOT / ".github/workflows/ros-ci.yml"
 if not ci_path.exists():

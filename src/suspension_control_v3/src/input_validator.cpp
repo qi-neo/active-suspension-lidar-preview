@@ -23,7 +23,7 @@ const char* to_string(RejectReason reason) {
         case RejectReason::kFrameMismatch:   return "坐标系不符";
         case RejectReason::kBadSpacing:      return "采样间距非法";
         case RejectReason::kBadWheelDist:    return "轮距非法";
-        case RejectReason::kLengthMismatch:  return "左右长度不一致";
+        case RejectReason::kLengthMismatch:  return "轮迹或有效性掩码长度不一致";
         case RejectReason::kQualityTooLow:   return "数据质量不足";
         case RejectReason::kHeightOutOfRange:return "高程超出物理范围";
         case RejectReason::kJumpTooLarge:    return "帧间跳变过大";
@@ -36,7 +36,7 @@ RoadProfileValidator::RoadProfileValidator(const ValidatorParams& params) : para
 void RoadProfileValidator::reset() {
     accepted_ = suspension_preview_v2::RoadProfileFrame{};
     has_accepted_ = false;
-    accepted_at_sec_ = 0.0;
+    accepted_quality_ = 0;
     accepted_count_ = 0;
     rejected_count_ = 0;
     last_reason_ = RejectReason::kNone;
@@ -68,7 +68,7 @@ ValidationResult RoadProfileValidator::validate(
         ++rejected_count_;
         return r;
     }
-    if (r.age_ms > params_.max_age_ms) {
+    if (!std::isfinite(r.age_ms) || r.age_ms > params_.max_age_ms) {
         last_reason_ = RejectReason::kStaleProfile;
         r.reason = last_reason_;
         ++rejected_count_;
@@ -97,7 +97,7 @@ ValidationResult RoadProfileValidator::validate(
     // 通过
     accepted_ = frame;
     has_accepted_ = true;
-    accepted_at_sec_ = now_sec;
+    accepted_quality_ = r.quality;
     ++accepted_count_;
     last_reason_ = RejectReason::kNone;
     r.ok = true;
@@ -117,7 +117,9 @@ bool RoadProfileValidator::check_geometry(
         r.reason = RejectReason::kBadWheelDist;
         return false;
     }
-    if (frame.left.size() != frame.right.size()) {
+    if (frame.left.size() != frame.right.size() ||
+        frame.left.valid.size() != frame.left.size() ||
+        frame.right.valid.size() != frame.right.size()) {
         r.reason = RejectReason::kLengthMismatch;
         return false;
     }
@@ -180,7 +182,8 @@ bool RoadProfileValidator::check_jump(
 
 bool RoadProfileValidator::fresh(double now_sec) const {
     if (!has_accepted_) return false;
-    return (now_sec - accepted_.stamp_sec) * 1000.0 <= params_.max_age_ms;
+    const double age_ms = (now_sec - accepted_.stamp_sec) * 1000.0;
+    return age_ms >= -params_.max_future_ms && age_ms <= params_.max_age_ms;
 }
 
 bool RoadProfileValidator::latest(suspension_preview_v2::RoadProfileFrame& out) const {

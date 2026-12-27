@@ -1,5 +1,5 @@
 // 串口低层封装（与 ROS 解耦）
-// 关键点：raw 模式（cfmakeraw）、关硬件流控、阻塞写满 + tcdrain、错误可查
+// 关键点：raw 模式（cfmakeraw）、关硬件流控、限时写满并检查发送队列、错误可查
 #pragma once
 
 #include <cstddef>
@@ -22,7 +22,7 @@ public:
     void close();
     bool is_open() const { return fd_ >= 0; }
 
-    // 循环写满 + tcdrain，等待数据真正发出
+    // 循环写满并等待系统发送队列清空；成功不表示对端已执行或应答。
     bool write_all(const uint8_t* data, std::size_t len);
     bool write_all(const std::vector<uint8_t>& data) {
         return write_all(data.data(), data.size());
@@ -35,6 +35,7 @@ public:
 
 private:
     int fd_{-1};
+    int baud_rate_{115200};
     std::string device_;
     std::string last_error_;
 };

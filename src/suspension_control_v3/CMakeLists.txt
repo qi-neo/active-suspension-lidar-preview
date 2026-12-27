@@ -175,6 +175,7 @@ ament_export_dependencies(rosidl_default_runtime)
 if(BUILD_TESTING)
   # 离线自检本身就是完整测试：失败时返回非 0，ctest 据此判定
   add_test(NAME control_selftest COMMAND control_selftest)
+  set_tests_properties(control_selftest PROPERTIES TIMEOUT 45)
 endif()
 
 ament_package()

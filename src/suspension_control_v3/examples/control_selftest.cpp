@@ -40,6 +40,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <future>
 #include <memory>
 #include <thread>
 #include <cstdint>
@@ -55,6 +56,7 @@
 #include "suspension_control_v3/msg_convert.hpp"
 #include "suspension_control_v3/temporal_fuser.hpp"
 #include "suspension_control_v3/param_check.hpp"
+#include "suspension_control_v3/profile_sampling.hpp"
 #include "suspension_control_v3/realtime.hpp"
 
 // 让 FIR 的"时间步长折算成距离"恰好等于剖面格距的车速：
@@ -601,6 +603,8 @@ void test_zero_calibration() {
 
     // 复位后标定基准清零
     fx.loop.request_estop("test");
+    fx.advance(0.005);
+    check(fx.loop.status().state == ControlState::kEmergency, "先执行急停，再复位标定");
     fx.loop.clear_estop();
     check(fx.loop.request_reset(), "复位应成功");
     check(fx.loop.status().calibration_samples == 0, "复位后标定样本应清零");
@@ -3592,6 +3596,241 @@ private:
     std::string err_;
 };
 
+// 一个由测试显式放行的写操作，避免靠 sleep 猜测后台线程是否已取走目标。
+class GatedDriver : public AsyncProbeDriver {
+public:
+    bool set_target_height(const std::array<int, 4>& value) override {
+        if (first_) {
+            first_ = false;
+            entered.set_value();
+            release.get_future().wait();
+            return false;
+        }
+        return AsyncProbeDriver::set_target_height(value);
+    }
+    bool set_mode(suspension_preview_v2::SuspensionMode mode) override {
+        ++mode_calls;
+        return mode == suspension_preview_v2::SuspensionMode::Emergency;
+    }
+
+    std::promise<void> entered, release;
+    std::atomic<int> mode_calls{0};
+private:
+    bool first_{true};
+};
+
+void test_command_recovery() {
+    section("44. 重复急停、在途写入、失败退出");
+    using namespace std::chrono_literals;
+    using Mode = suspension_preview_v2::SuspensionMode;
+    for (bool async : {false, true}) {
+        LoopFixture fx;
+        auto drv = std::make_shared<AsyncProbeDriver>();
+        drv->connect();
+        auto sink = async ? make_async_command_sink(drv, 0.005) : make_direct_command_sink(drv);
+        fx.loop.set_driver(drv);
+        fx.loop.set_command_sink(sink);
+        for (int cycle = 1; cycle <= 2; ++cycle) {
+            fx.advance(3.0);
+            check(fx.loop.status().state == ControlState::kBalancing, "每轮都应能进入闭环");
+            fx.loop.request_estop("test");
+            fx.advance(0.2);
+            check(fx.loop.status().state == ControlState::kEmergency, "每轮都应进入急停");
+            check(sink->flush(2.0) && drv->estop_calls == cycle, "每轮恰好成功写一次急停");
+            check(!fx.loop.request_reset() && sink->emergency_stop_delivered(),
+                  "未解除锁存时复位不能清除送达状态");
+            fx.loop.clear_estop();
+            check(fx.loop.request_reset() && !sink->emergency_stop_delivered(),
+                  "复位后重新武装急停");
+        }
+        drv->estop_fail = true;
+        fx.loop.request_estop("lost link");
+        fx.loop.clear_estop();
+        check(!fx.loop.request_reset(), "同一拍内的复位不能吞掉急停请求");
+        fx.advance(0.02);
+        fx.loop.clear_estop();
+        check(!fx.loop.request_reset(), "仍在重试的急停不能被复位取消");
+        drv->estop_fail = false;
+        fx.advance(0.2);
+        check(sink->flush(2.0) && fx.loop.request_reset(), "急停补发成功后可复位");
+    }
+
+    {
+        auto drv = std::make_shared<GatedDriver>();
+        auto sink = make_async_command_sink(drv);
+        sink->submit({5, 5, 5, 5});
+        check(drv->entered.get_future().wait_for(2s) == std::future_status::ready,
+              "驱动已进入写操作");
+        check(!sink->flush(0.005), "写操作未完成时 flush 必须超时");
+        sink->submit({8, 8, 8, 8});
+        sink->submit_mode(Mode::Balancing);
+        sink->request_emergency_stop();
+        sink->submit_mode(Mode::Emergency);
+        sink->submit({0, 0, 0, 0});
+        sink->submit({9, 9, 9, 9});
+        check(!sink->submit_mode(Mode::Balancing) && drv->mode_calls == 0,
+              "急停期间不接受普通模式，串口写不得并行");
+        drv->release.set_value();
+        check(sink->flush(2.0), "急停、模式和回中都应完成");
+        check(drv->estop_calls == 1 && drv->mode_calls == 1 && drv->calls == 1 &&
+                  drv->last == std::array<int, 4>{},
+              "不得恢复急停前的排队目标、失败重试或急停后的非零目标");
+    }
+    {
+        LoopFixture fx(true);
+        fx.driver->send_fail_ = true;
+        fx.advance(0.005);
+        const int calls = fx.driver->cmd_calls_;
+        fx.driver->send_fail_ = false;
+        fx.advance(0.005);
+        check(calls > 0 && fx.driver->cmd_calls_ > calls, "强制回中失败后同值也要重试");
+    }
+    {
+        auto drv = std::make_shared<AsyncProbeDriver>();
+        auto sink = make_async_command_sink(drv, 5.0);
+        drv->fail = true;
+        sink->submit({1, 1, 1, 1});
+        for (int i = 0; i < 1000 && !sink->stats().failed; ++i) std::this_thread::sleep_for(1ms);
+        check(sink->stats().failed > 0, "普通指令已失败并等待重试");
+        sink->request_emergency_stop();
+        check(sink->flush(1.0) && drv->estop_calls == 1, "急停应打断普通指令的退避等待");
+        sink->reset_after_recovery();
+        drv->fail = false;
+        sink->submit({2, 2, 2, 2});
+        check(sink->flush(1.0) && drv->last[0] == 2, "复位后可恢复非零目标");
+    }
+    for (bool stop : {false, true}) {
+        auto drv = std::make_shared<AsyncProbeDriver>();
+        drv->fail = drv->estop_fail = true;
+        auto sink = make_async_command_sink(drv, 5.0);
+        if (stop) sink->request_emergency_stop();
+        else sink->submit({1, 1, 1, 1});
+        check(!sink->flush(0.01), "失败待重试时不得报告成功");
+        auto done = std::async(std::launch::async, [s = std::move(sink)]() mutable { s.reset(); });
+        check(done.wait_for(3s) == std::future_status::ready, "持续失败时析构应中断重试等待");
+        drv->fail = drv->estop_fail = false;  // 即使回归失败，也让测试可以退出
+        done.get();
+    }
+}
+
+void test_input_freshness() {
+    section("45. 采集时间、异常数据和复位");
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    LoopFixture fx;
+    fx.advance(3.0);
+    fx.loop.submit_speed(2.0, fx.t - 1.0);
+    fx.advance(0.01);
+    check(fx.loop.status().speed_mps == 0.0, "晚到的过期里程计不能重新生效");
+    fx.loop.submit_speed(3.0, fx.t);
+    fx.loop.submit_speed(5.0, fx.t - 0.1);
+    fx.advance(0.01);
+    check(fx.loop.status().speed_mps == 3.0, "乱序速度不能覆盖较新读数");
+    fx.loop.submit_speed(-1.0, fx.t);
+    fx.loop.submit_speed(3.0, fx.t - 0.01);
+    fx.advance(0.01);
+    check(fx.loop.status().speed_mps == 0.0 && fx.loop.status().lookahead_m == 1.0,
+          "倒档立即撤销旧车速并回退固定距离");
+    fx.loop.submit_speed(3.0, fx.t + 5.0);
+    fx.advance(0.01);
+    check(fx.loop.status().speed_mps == 0.0, "过度超前的速度无效");
+    fx.loop.submit_speed(3.0, fx.t);
+    fx.loop.submit_speed(nan, fx.t);
+    fx.advance(0.01);
+    check(fx.loop.status().speed_mps == 0.0, "异常速度不能保留前进读数");
+
+    std::vector<ObstacleAhead> obs{{0.5, 0.3, 0.3}};
+    fx.loop.submit_obstacles(obs, fx.t - 0.3);
+    fx.advance(0.01);
+    check(fx.loop.status().obstacle_count == 0, "延迟超过剖面有效期的障碍快照无效");
+    fx.loop.submit_obstacles(obs, fx.t);
+    fx.loop.submit_obstacles({}, fx.t - 0.05);
+    fx.advance(0.01);
+    check(fx.loop.status().obstacle_count == 1, "乱序空包不能清除新快照");
+    fx.loop.request_estop("test");
+    fx.advance(0.25);
+    check(fx.loop.status().obstacle_count == 0 && fx.loop.status().nearest_obstacle_m < 0,
+          "急停时也要淘汰断流障碍");
+    fx.loop.submit_obstacles(obs, fx.t);
+    fx.advance(0.01);
+    fx.loop.clear_estop();
+    check(fx.loop.request_reset() && fx.loop.status().obstacle_count == 0 &&
+              !fx.loop.status().attitude_accepted,
+          "复位清空语义预瞄与姿态状态");
+    fx.advance(0.01);
+    check(fx.loop.status().obstacle_count == 0, "复位不沿用旧快照");
+
+    RoadProfileValidator val(ValidatorParams{});
+    auto bad = make_frame(1.0);
+    bad.left.valid.clear();
+    check(val.validate(bad, 1.0).reason == RejectReason::kLengthMismatch,
+          "在读掩码前拒绝长度不符的轮迹");
+    check(!val.validate(make_frame(nan), 1.0).ok && !val.validate(make_frame(1.0), nan).ok,
+          "非有限采集时间和时钟均应拒绝");
+    check(val.validate(make_frame(2.0), 2.0).ok && !val.fresh(1.0), "时钟回跳后未来帧无效");
+    Attitude att;
+    att.valid = true;
+    att.stamp_sec = nan;
+    check(!fx.loop.submit_attitude(att, fx.t), "非有限姿态时间戳无效");
+    double roll = 0.0, pitch = 0.0;
+    check(!imu_roll_pitch(0, 0, 0, 0, roll, pitch) && !imu_roll_pitch(nan, 0, 0, 1, roll, pitch),
+          "零或非有限四元数不能当水平姿态");
+    check(imu_roll_pitch(2 * std::sin(0.1), 0, 0, 2 * std::cos(0.1), roll, pitch) &&
+              std::fabs(roll - 0.2) < 1e-12, "非单位四元数须先归一化");
+    bool interp = false;
+    double h = 0;
+    const auto frame = make_frame(2.0);
+    check(!sample_lane(frame.left, nan, frame.spacing, h, interp) &&
+              sample_lane(frame.left, 1e100, frame.spacing, h, interp),
+          "取样应拒绝非有限距离，巨大有限距离回退到边界");
+
+    fx.advance(3.0, 0.0, 0.0, 0.0, 0.02);
+    check(fx.loop.status().fused_frames > 0, "闭环应有新鲜剖面");
+    att.stamp_sec = fx.t + 0.25;
+    fx.loop.submit_attitude(att, att.stamp_sec);
+    const auto& st = fx.loop.step(att.stamp_sec, 0.005);
+    check(st.state == ControlState::kBalancing && st.fused_frames == 0 &&
+              st.output.feedforward_mm == std::array<double, 4>{},
+          "降级去抖期间也不可使用过期剖面做前馈");
+}
+
+void test_fusion_cache() {
+    section("46. 融合结果复用与失效");
+    TemporalProfileFuser f;
+    auto older = make_frame(1.0, 0.01, 0.01);
+    auto newer = make_frame(1.125, 0.01, 0.0);
+    f.push(older);
+    f.push(newer);
+    RoadProfileFrame out, again;
+    check(f.fuse(1.125, true, 1.0, out) && f.last_used_frames() == 2,
+          "两帧融合应使用两份数据");
+    const double dispersion = f.last_mean_dispersion_mm();
+    check(f.fuse(1.25, true, 1.0, again) && again.left.height == out.left.height &&
+              again.right.valid == out.right.valid && f.last_mean_dispersion_mm() == dispersion,
+          "位移相同时复用结果和诊断");
+    f.fuse(1.25, true, 2.0, again);
+    check(again.left.height[0] != out.left.height[0], "车速变化必须重新对齐");
+    f.params().max_dispersion_m = 0.001;
+    f.fuse(1.25, true, 2.0, again);
+    check(f.last_low_confidence_cells() > 0 && again.left.valid[0] == kInvalid,
+          "只修改离散度阈值也要重算");
+    f.fuse(1.375, true, 2.0, again);
+    check(f.last_used_frames() == 1 && f.last_low_confidence_cells() == 0 &&
+              again.left.height == newer.left.height, "旧帧过期后恢复直通");
+    f.params().max_dispersion_m = 0.03;
+    f.push(make_frame(1.375, 0.0, 0.02));
+    f.fuse(1.375, true, 2.0, again);
+    check(f.last_used_frames() == 2 && again.stamp_sec == 1.375, "新帧到达必须刷新缓存");
+    auto shifted = make_frame(1.4);
+    shifted.spacing = 0.055f;
+    f.push(shifted);
+    f.fuse(1.4, true, 2.0, again);
+    check(f.last_used_frames() == 1 && again.spacing == shifted.spacing,
+          "格数相同但间距不同的轮迹不能按同一坐标融合");
+    f.reset();
+    check(!f.fuse_view(2.0, true, 2.0) && f.last_used_frames() == 0,
+          "复位清除融合结果与诊断");
+}
+
 void test_async_command_sink() {
     section("41. 异步命令通道：不阻塞 / 合并 / 重试 / 急停优先");
     auto drv = std::make_shared<AsyncProbeDriver>();
@@ -3662,7 +3901,8 @@ void test_loop_nonblocking_downlink() {
     lp.require_driver = false;
     SuspensionControlLoop loop(lp, ValidatorParams{}, StateMachineParams{}, ControlParams{});
     loop.set_driver(drv);
-    loop.set_command_sink(make_async_command_sink(drv, 0.005));
+    auto sink = make_async_command_sink(drv, 0.005);
+    loop.set_command_sink(sink);
 
     drv->block_ms = 20;  // 每次写阻塞 20 ms（远大于 5 ms 控制周期）
     const auto wall0 = std::chrono::steady_clock::now();
@@ -3681,6 +3921,8 @@ void test_loop_nonblocking_downlink() {
             .count();
     check(wall_ms < 1000.0, "异步通道下 600 拍不应被 20 ms/次的串口写拖住");
     check(loop.status().command_sink_async, "状态应标记为异步通道");
+    check(sink->flush(2.0), "等待模拟驱动完成最后一次写入");
+    loop.step(t, 0.005);  // 刷新统计，不能假设后台线程已在 600 拍仿真内跑完
     check(loop.status().command_last_sent_age_ms >= 0.0, "通道应有成功写入记录");
     std::printf("  600 拍耗时 %.1f ms（驱动每次写阻塞 20 ms），已发 %zu 条\n", wall_ms,
                 loop.status().commands_sent);
@@ -3788,6 +4030,9 @@ int main() {
     test_async_command_sink();
     test_loop_nonblocking_downlink();
     test_realtime_setup();
+    test_command_recovery();
+    test_input_freshness();
+    test_fusion_cache();
 
     std::printf("\n----------------------------------------\n");
     std::printf("检查项 %d，失败 %d -> %s\n", g_checks, g_failed,

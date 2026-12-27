@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace suspension_control_v3 {
 
@@ -33,14 +34,17 @@ SuspensionControlLoop::SuspensionControlLoop(const ControlLoopParams& params,
 
 void SuspensionControlLoop::set_driver(
     std::shared_ptr<suspension_preview_v2::ISuspensionDriver> driver) {
+    if (driver_ == driver) return;
     driver_ = std::move(driver);
-    mode_pushed_ = false;
-    // 没显式注入通道时退化成同步写：与旧版行为完全一致
-    if (!sink_) sink_ = make_direct_command_sink(driver_);
+    set_command_sink(driver_ ? make_direct_command_sink(driver_) : nullptr);
 }
 
 void SuspensionControlLoop::set_command_sink(std::shared_ptr<ICommandSink> sink) {
     sink_ = std::move(sink);
+    last_sink_sent_ = last_sink_failed_ = 0;
+    mode_pushed_ = false;
+    estop_attempted_ = false;
+    retry_command_ = true;
 }
 
 ValidationResult SuspensionControlLoop::submit_profile(
@@ -75,7 +79,8 @@ bool SuspensionControlLoop::submit_attitude(const Attitude& attitude, double now
         // （20° 已急停，70° 却被静默忽略）。标记出来交给状态机进急停。
         attitude_implausible_ = true;
         ok = false;
-    } else if (status_.attitude_age_ms > params_.max_attitude_age_ms ||
+    } else if (!std::isfinite(status_.attitude_age_ms) ||
+               status_.attitude_age_ms > params_.max_attitude_age_ms ||
                status_.attitude_age_ms < -params_.max_attitude_age_ms) {
         ok = false;
     }
@@ -94,16 +99,18 @@ bool SuspensionControlLoop::submit_attitude(const Attitude& attitude, double now
     return true;
 }
 
-void SuspensionControlLoop::submit_speed(double speed_mps, double now_sec) {
-    // 负车速（倒档）与非有限值直接忽略：预瞄取样只对前进方向有意义，
-    // 倒档时按前进距离取样会取到车身侧后方的路面
-    if (!std::isfinite(speed_mps) || speed_mps < 0.0) return;
-    has_speed_ = true;
-    speed_mps_ = speed_mps;
-    speed_stamp_sec_ = now_sec;
+void SuspensionControlLoop::submit_speed(double speed_mps, double stamp_sec) {
+    if (!std::isfinite(stamp_sec) || (speed_stamp_sec_ && stamp_sec < *speed_stamp_sec_)) return;
+    speed_stamp_sec_ = stamp_sec;
+    // 保留无效读数的时间戳，避免倒车后晚到的前进读数重新启用运动补偿。
+    speed_mps_ = std::isfinite(speed_mps) && speed_mps >= 0.0 ? speed_mps : -1.0;
 }
 
-void SuspensionControlLoop::submit_obstacles(std::vector<ObstacleAhead> obstacles) {
+void SuspensionControlLoop::submit_obstacles(std::vector<ObstacleAhead> obstacles,
+                                              std::optional<double> stamp_sec) {
+    if (stamp_sec && (!std::isfinite(*stamp_sec) ||
+                      (obstacle_stamp_sec_ && *stamp_sec < *obstacle_stamp_sec_))) return;
+    obstacle_stamp_sec_ = stamp_sec;
     // 只要订阅了就置位，哪怕这一包是空的：空包表示"视野内无障碍"，
     // 与"根本没订阅"是两回事，后者才需要控制器完全跳过语义分支
     obstacles_ = std::move(obstacles);
@@ -150,7 +157,7 @@ void SuspensionControlLoop::update_actuator_feedback(double now_sec) {
     // 话题优先，是因为发布者通常比这里的轮询更靠近硬件（串口可能在另一路节点上），
     // 而且不占控制环的阻塞读预算
     const bool topic_fresh =
-        has_position_topic_ &&
+        has_position_topic_ && now_sec >= position_stamp_sec_ &&
         (now_sec - position_stamp_sec_) <= params_.position_timeout_s;
 
     std::array<int, suspension_preview_v2::kSuspensionWheelCount> actual{};
@@ -183,7 +190,7 @@ void SuspensionControlLoop::update_actuator_feedback(double now_sec) {
         // 作动器在追 last_command_，本拍新指令本来就还没执行到，
         // 拿它比会在每次正常快速动作时都产生大偏差——那是跟随过程不是堵转
         const double err =
-            std::fabs(static_cast<double>(last_command_[k] - actual[k]));
+            std::fabs(static_cast<double>(last_command_[k]) - actual[k]);
         status_.position_error_mm[k] = err;
         max_err = std::max(max_err, err);
         if (err > params_.stall_error_mm) stalled = true;
@@ -221,7 +228,7 @@ void SuspensionControlLoop::apply_command(
     // 去重比较的基准必须是"已经成功送达的值"，而不是"上一次想发的值"：
     // 先更新后发送的话，串口写失败一次就会被下一拍的"没变化"判据吞掉，
     // 作动器永远收不到这条指令，除了 driver_errors 看不出任何异常。
-    if (!force && next == last_command_) return;
+    if (!force && !retry_command_ && next == last_command_) return;
 
     if (!params_.enable_driver || !sink_) {
         // 纯软件/未接驱动器：没有"送达"概念，直接记账
@@ -230,12 +237,13 @@ void SuspensionControlLoop::apply_command(
     }
 
     sink_->submit(next);
+    retry_command_ = false;
 
     if (sink_->is_async()) {
         // 异步通道：去重基准是"已投递"。真正写入与失败重试在后台线程，
         // 送达情况通过 status_.command_* 与 command_last_sent_age_ms 观察
         last_command_ = next;
-        if (force) sink_->flush(0.05);  // 状态跃迁：确认关键指令真的出去了
+        // 状态跃迁也不能在控制线程等待串口，重试及急停优先级由通道负责。
         return;
     }
 
@@ -245,6 +253,8 @@ void SuspensionControlLoop::apply_command(
     if (st.sent > last_sink_sent_) {
         last_sink_sent_ = st.sent;
         last_command_ = next;
+    } else {
+        retry_command_ = true;  // 强制回中失败时，即使旧指令也是零，下一拍仍须重试
     }
 }
 
@@ -270,7 +280,7 @@ const ControlLoopStatus& SuspensionControlLoop::step(double now_sec, double dt) 
         const double attitude_age_ms = (now_sec - attitude_.stamp_sec) * 1000.0;
         status_.attitude_age_ms = attitude_age_ms;
         if (attitude_.valid &&
-            (attitude_age_ms > params_.max_attitude_age_ms ||
+            (!std::isfinite(attitude_age_ms) || attitude_age_ms > params_.max_attitude_age_ms ||
              attitude_age_ms < -params_.max_attitude_age_ms)) {
             attitude_.valid = false;
             status_.attitude_accepted = false;
@@ -281,18 +291,17 @@ const ControlLoopStatus& SuspensionControlLoop::step(double now_sec, double dt) 
     // 周期时长封顶后再往下传。dt 异常大时（抖动、卡顿、断点），状态机里所有
     // "累计时长"型判据都会被一次性推过阈值，速率限制也会按它放行一个大跳变。
     // 宁可让计时少推进一拍，也不能让它跳过去
-    const double step_dt = std::clamp(dt, 0.0, params_.max_step_dt);
+    const double step_dt = std::isfinite(dt) ? std::clamp(dt, 0.0, params_.max_step_dt) : 0.0;
 
     // ---- 组装状态机输入 ----
     // 质量分取"手上这帧可用数据"的，而不是最近一次校验结果：
     // 单帧被拒不代表当前数据变差，否则会因一帧坏数据误判为不健康
-    suspension_preview_v2::RoadProfileFrame held;
-    const bool has_held = validator_->latest(held);
+    const bool has_held = validator_->accepted_count() != 0;
 
     // 剖面帧龄：当前拍与所使用剖面采集时刻的差。负值（时钟跳变）按 0 计。
     // 两个用途：填入 ControlInput 做前馈取样的运动补偿；上报供联调观察
     const double profile_age_s =
-        has_held ? std::max(0.0, now_sec - held.stamp_sec) : 0.0;
+        has_held ? std::max(0.0, now_sec - validator_->accepted_stamp_sec()) : 0.0;
     status_.profile_age_ms = profile_age_s * 1000.0;
 
     // 车速过期判定用控制环时钟（now_sec），不用数据到达时刻。
@@ -300,8 +309,15 @@ const ControlLoopStatus& SuspensionControlLoop::step(double now_sec, double dt) 
     // 也不用一个可能已经不准的车速去算取样距离。
     // 放在契约分支之前：降级保持期不上新输出，但这两个诊断字段仍要反映
     // 当前真实状态，否则联调时看到的是上一段闭环的陈旧值
-    const bool speed_ok =
-        has_speed_ && (now_sec - speed_stamp_sec_) <= params_.speed_timeout_s;
+    const auto& limits = validator_->params();
+    const auto fresh = [now_sec, &limits](double stamp_sec, double timeout_s) {
+        const double age = now_sec - stamp_sec;
+        return age >= -limits.max_future_ms * 0.001 && age <= timeout_s;
+    };
+    if (speed_stamp_sec_ && !fresh(*speed_stamp_sec_, params_.speed_timeout_s)) {
+        speed_stamp_sec_.reset();
+    }
+    const bool speed_ok = speed_stamp_sec_ && speed_mps_ >= 0.0;
     status_.speed_mps = speed_ok ? speed_mps_ : 0.0;
     {
         ControlInput li;
@@ -311,14 +327,42 @@ const ControlLoopStatus& SuspensionControlLoop::step(double now_sec, double dt) 
         status_.lookahead_m = effective_lookahead(li, controller_->params());
     }
 
+    // 与剖面同源的语义快照也会断流。提前更新诊断，避免降级或急停时显示旧障碍。
+    if (has_obstacles_) {
+        if (!obstacle_stamp_sec_) obstacle_stamp_sec_ = now_sec;
+        if (!fresh(*obstacle_stamp_sec_, limits.max_age_ms * 0.001)) {
+            has_obstacles_ = false;
+            obstacle_stamp_sec_.reset();
+            obstacles_.clear();
+        }
+    }
+    // 诊断上报：预瞄范围内的障碍数量与最近距离。nearest < 0 表示无
+    status_.obstacle_count = 0;
+    status_.nearest_obstacle_m = -1.0;
+    if (has_obstacles_) {
+        const double reach = std::max(params_.lookahead_m, status_.lookahead_m);
+        double nearest = std::numeric_limits<double>::infinity();
+        for (const auto& o : obstacles_) {
+            if (!std::isfinite(o.dist_m) || o.dist_m < 0.0 || o.dist_m > reach) continue;
+            ++status_.obstacle_count;
+            nearest = std::min(nearest, o.dist_m);
+        }
+        if (nearest < std::numeric_limits<double>::infinity()) {
+            status_.nearest_obstacle_m = nearest;
+        }
+    }
+
     // ---- 多帧融合 ----
     // 状态机的健康度判据仍用原始帧（链路是否在供数、质量如何，那是数据链
     // 的问题）；融合帧只喂控制器——它是"同样的路更好的估计"，不是新的数据源。
     // 无车速时融合器自动退化为直通最新帧（位置无法对齐，混融比不融更坏）
-    const bool has_fused = fuser_.fuse(now_sec, speed_ok, status_.speed_mps, fused_);
-    status_.fused_frames = fuser_.last_used_frames();
-    status_.low_confidence_cells = fuser_.last_low_confidence_cells();
-    status_.mean_dispersion_mm = fuser_.last_mean_dispersion_mm();
+    // 降级有去抖时间，但过期剖面必须从本拍起停止参与前馈。
+    const bool profile_fresh = validator_->fresh(now_sec);
+    const auto* profile = profile_fresh
+        ? fuser_.fuse_view(now_sec, speed_ok, status_.speed_mps) : nullptr;
+    status_.fused_frames = profile ? fuser_.last_used_frames() : 0;
+    status_.low_confidence_cells = profile ? fuser_.last_low_confidence_cells() : 0;
+    status_.mean_dispersion_mm = profile ? fuser_.last_mean_dispersion_mm() : 0;
 
     // 作动器位置反馈：有反馈才能判堵转，也才能让 sync_reference 用实际位置
     update_actuator_feedback(now_sec);
@@ -326,8 +370,8 @@ const ControlLoopStatus& SuspensionControlLoop::step(double now_sec, double dt) 
     SafetyInputs in;
     in.profile_valid = new_profile_valid_;
     in.profile_rejected = new_profile_rejected_;
-    in.profile_fresh = validator_->fresh(now_sec);
-    in.profile_quality = has_held ? held.quality() : 0;
+    in.profile_fresh = profile_fresh;
+    in.profile_quality = validator_->accepted_quality();
     in.min_quality = validator_->params().min_quality;
     new_profile_valid_ = false;
     new_profile_rejected_ = false;
@@ -369,6 +413,7 @@ const ControlLoopStatus& SuspensionControlLoop::step(double now_sec, double dt) 
     }
 
     const StateMachineOutput sm = state_machine_->tick(in, step_dt);
+    estop_pending_tick_ = false;
 
     // 状态跃迁要在覆盖 status_ 之前捕获：回中/急停进入时要强制下发一次，
     // 否则去重会吞掉与 last_command_ 相同的回中指令
@@ -380,38 +425,24 @@ const ControlLoopStatus& SuspensionControlLoop::step(double now_sec, double dt) 
     status_.hold_output = sm.hold_output;
     status_.output_zero = sm.output_zero;
 
-    // ---- 模式变化时下发一次 ----
-    if (params_.enable_driver && driver_) {
-        if (!mode_pushed_ || sm.mode != last_mode_) {
-            if (driver_->set_mode(sm.mode)) {
-                last_mode_ = sm.mode;
-                mode_pushed_ = true;
-            }
-        }
-    }
-
-    // ---- 硬件急停：直到送达为止 ----
-    // 只下发目标高度 0 是不够的：那是位置伺服指令，作动器按自身速度慢慢走回零位；
-    // 硬件急停是毫秒级的切断使能/泄压，两者安全等级不同，不能互相替代。
-    //
-    // 但"只在跃迁那一拍调用一次"是错的：串口写失败一次（丢帧、忙、线被拔）
-    // 就再也不会重试，系统会停在"以为已经急停"的状态里。现在的语义是：
-    // 成功后不再重复（符合"一次触发即保持"），失败则按 10 Hz 重试直到成功。
-    if (sm.state == ControlState::kEmergency) {
-        const bool retry_due = (now_sec - last_estop_attempt_sec_) >= 0.1;
-        if (!estop_sent_ok_ && params_.enable_driver && sink_) {
-            // 通道可能在上两次轮询之间已经送达，先同步一次状态
-            if (sink_->emergency_stop_delivered()) {
-                estop_sent_ok_ = true;
-            } else if (retry_due) {
-                last_estop_attempt_sec_ = now_sec;
+    // 先锁存急停，撤销旧目标。同步驱动失败后按 10 Hz 重试，异步由后台重试。
+    // 同一轮内是否成功由命令通道统一记录，复位成功后才开启下一轮。
+    if (params_.enable_driver && sink_) {
+        if (sm.state == ControlState::kEmergency) {
+            const double elapsed = now_sec - last_estop_attempt_sec_;
+            if (!estop_attempted_ ||
+                (!sink_->is_async() && (elapsed >= 0.1 || elapsed < 0.0) &&
+                 !sink_->emergency_stop_delivered())) {
                 sink_->request_emergency_stop();
+                estop_attempted_ = true;
+                last_estop_attempt_sec_ = now_sec;
             }
         }
-    } else {
-        // 离开急停后重新武装：下次进 Emergency 需要重新下发一次
-        estop_sent_ok_ = false;
-        last_estop_attempt_sec_ = -1.0e9;
+        // 模式、急停、目标必须串行写入，否则并发访问串口和帧序号会产生竞争。
+        if ((!mode_pushed_ || sm.mode != last_mode_) && sink_->submit_mode(sm.mode)) {
+            last_mode_ = sm.mode;
+            mode_pushed_ = true;
+        }
     }
 
     // ---- 零位标定：只在 Calibrating 阶段、姿态可信时累计 ----
@@ -429,6 +460,7 @@ const ControlLoopStatus& SuspensionControlLoop::step(double now_sec, double dt) 
     }
 
     // ---- 按输出契约决定这一拍做什么 ----
+    status_.sample_position_m = 0.0;
     if (sm.hold_output) {
         // 不重新计算，保持上一次下发值。
         // 诊断字段要填真实保持的值而不是清零：降级期间状态消息若显示全零，
@@ -505,28 +537,12 @@ const ControlLoopStatus& SuspensionControlLoop::step(double now_sec, double dt) 
     // 喂给控制器的是融合帧（多帧降噪 + 兜住单帧局部失效），而不是原始帧。
     // 融合帧携带最新帧的时间戳，控制器的帧龄补偿照旧只补这一份，
     // 与融合器内部的位置对齐不重不漏
-    ci.profile = has_fused ? &fused_ : nullptr;
+    ci.profile = profile;
 
     // 语义预瞄：把最新一包障碍物交给控制器（指针只在本次 compute 期间有效，
     // 控制器不会留存）。未订阅时 has_obstacles 为假，控制器整段跳过
     ci.obstacles = &obstacles_;
     ci.has_obstacles = has_obstacles_;
-
-    // 诊断上报：预瞄范围内的障碍数量与最近距离。nearest < 0 表示无
-    status_.obstacle_count = 0;
-    status_.nearest_obstacle_m = -1.0;
-    if (has_obstacles_) {
-        const double reach = std::max(params_.lookahead_m, status_.lookahead_m);
-        double nearest = std::numeric_limits<double>::infinity();
-        for (const auto& o : obstacles_) {
-            if (!std::isfinite(o.dist_m) || o.dist_m < 0.0 || o.dist_m > reach) continue;
-            ++status_.obstacle_count;
-            nearest = std::min(nearest, o.dist_m);
-        }
-        if (nearest < std::numeric_limits<double>::infinity()) {
-            status_.nearest_obstacle_m = nearest;
-        }
-    }
 
     status_.output = controller_->compute(ci, step_dt);
     // 限幅/速率限制是"输出已经不等于控制律算出来的值"的信号。
@@ -543,16 +559,24 @@ const ControlLoopStatus& SuspensionControlLoop::step(double now_sec, double dt) 
 }
 
 void SuspensionControlLoop::request_estop(const char* reason) {
+    estop_pending_tick_ = true;
     state_machine_->request_estop(reason);
 }
 
 void SuspensionControlLoop::clear_estop() {
-    state_machine_->clear_estop();
+    // 两次 ROS 回调可能落在同一个控制周期内，至少先执行一拍急停。
+    if (!estop_pending_tick_) state_machine_->clear_estop();
 }
 
 bool SuspensionControlLoop::request_reset() {
+    // 复位不能越过尚未成功写入的急停；保持重试，链路恢复后由操作者重新复位。
+    if (estop_attempted_ && sink_ && !sink_->emergency_stop_delivered()) return false;
     const bool ok = state_machine_->request_reset();
     if (ok) {
+        if (sink_) sink_->reset_after_recovery();
+        estop_attempted_ = false;
+        retry_command_ = true;
+        new_profile_valid_ = new_profile_rejected_ = false;
         validator_->reset();
         controller_->reset();
         attitude_.valid = false;
@@ -566,9 +590,17 @@ bool SuspensionControlLoop::request_reset() {
         status_.calibration_samples = 0;
         status_.calibrated_roll_rad = 0.0;
         status_.calibrated_pitch_rad = 0.0;
-        has_speed_ = false;
+        speed_stamp_sec_.reset();
         speed_mps_ = 0.0;
-        speed_stamp_sec_ = 0.0;
+        obstacles_.clear();
+        has_obstacles_ = false;
+        obstacle_stamp_sec_.reset();
+        status_.obstacle_count = 0;
+        status_.nearest_obstacle_m = -1.0;
+        status_.attitude_accepted = false;
+        status_.output = ControlOutput{};
+        status_.controller_saturated = false;
+        status_.controller_rate_limited = false;
         status_.speed_mps = 0.0;
         // 位置上报状态一并清掉：复位意味着"此前的历史与实际执行情况脱节了"，
         // 陈旧位置会让第一拍就基于错误基准判堵转

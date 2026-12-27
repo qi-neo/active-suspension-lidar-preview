@@ -84,6 +84,10 @@ public:
     void reset() override;
     const ValidatorParams& params() const override { return params_; }
 
+    // 控制周期只需最近一帧的时间和质量，避免拷贝两条轮迹并重扫掩码。
+    double accepted_stamp_sec() const { return accepted_.stamp_sec; }
+    uint8_t accepted_quality() const { return accepted_quality_; }
+
     std::size_t accepted_count() const { return accepted_count_; }
     std::size_t rejected_count() const { return rejected_count_; }
     RejectReason last_reason() const { return last_reason_; }
@@ -99,7 +103,7 @@ private:
     ValidatorParams params_;
     suspension_preview_v2::RoadProfileFrame accepted_;
     bool has_accepted_{false};
-    double accepted_at_sec_{0.0};
+    uint8_t accepted_quality_{0};
     std::size_t accepted_count_{0};
     std::size_t rejected_count_{0};
     RejectReason last_reason_{RejectReason::kNone};

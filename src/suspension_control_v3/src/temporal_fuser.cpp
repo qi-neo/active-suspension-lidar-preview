@@ -2,12 +2,13 @@
 
 #include <algorithm>
 #include <cmath>
-#include <vector>
 
 namespace suspension_control_v3 {
 
 void TemporalProfileFuser::push(const suspension_preview_v2::RoadProfileFrame& frame) {
-    buf_.push_back({frame.stamp_sec, frame});
+    cache_valid_ = false;
+    clamp_params();  // 外部可通过 params() 动态调整窗口
+    buf_.push_back(frame);
     while (buf_.size() > params_.frames) {
         buf_.pop_front();
     }
@@ -15,65 +16,62 @@ void TemporalProfileFuser::push(const suspension_preview_v2::RoadProfileFrame& f
 
 bool TemporalProfileFuser::fuse(double now_sec, bool has_speed, double speed_mps,
                                 suspension_preview_v2::RoadProfileFrame& out) {
-    last_used_frames_ = 0;
-    last_low_confidence_ = 0;
-    last_mean_dispersion_mm_ = 0.0;
-    if (buf_.empty()) return false;
+    const auto* result = fuse_view(now_sec, has_speed, speed_mps);
+    if (!result) return false;
+    out = *result;
+    return true;
+}
 
-    // 最新帧：坐标系基准，也是直通（退化）路径的输出
-    const Entry& newest = buf_.back();
+const suspension_preview_v2::RoadProfileFrame* TemporalProfileFuser::fuse_view(
+    double now_sec, bool has_speed, double speed_mps) {
+    if (buf_.empty()) return nullptr;
+    const auto& newest = buf_.back();
+    const auto passthrough = [this, &newest]() {
+        clear_result();
+        last_used_frames_ = 1;
+        return &newest;
+    };
+    if (!has_speed || !std::isfinite(speed_mps) || speed_mps <= 0.0 ||
+        params_.frames <= 1 || buf_.size() == 1 || !(newest.spacing > 0.0f)) {
+        return passthrough();
+    }
+
+    // push 已将窗口限制在 kMaxFrames 内。按采集顺序选帧，保持中位数和插值算法不变。
     const double a_newest = std::max(0.0, now_sec - newest.stamp_sec);
-
-    // 可用帧：帧龄不超限、几何与最新帧一致（格数不同无法按位置对齐）。
-    // 收集后只保留最新的 kMaxFrames 帧——params().frames 可被外部改大，
-    // 而每格的取样数组是定长的，超出的帧直接不用（宁少勿越界）
-    std::vector<const Entry*> usable;
-    usable.reserve(buf_.size());
-    for (const auto& e : buf_) {
-        const double age = std::max(0.0, now_sec - e.stamp_sec);
-        if (age > params_.max_age_s) continue;
-        if (e.frame.left.size() != newest.frame.left.size() ||
-            e.frame.right.size() != newest.frame.right.size()) {
-            continue;
-        }
-        usable.push_back(&e);
-        if (usable.size() > kMaxFrames) {
-            usable.erase(usable.begin());   // 丢掉最旧的，保住最新的
-        }
+    std::array<std::size_t, kMaxFrames> indices{};
+    std::array<double, kMaxFrames> shift{};
+    std::size_t count = 0;
+    const auto first = buf_.size() - std::min(buf_.size(), params_.frames);
+    for (std::size_t i = first; i < buf_.size(); ++i) {
+        const auto& frame = buf_[i];
+        const double age = std::max(0.0, now_sec - frame.stamp_sec);
+        if (age > params_.max_age_s || frame.left.size() != newest.left.size() ||
+            frame.right.size() != newest.right.size() || frame.spacing != newest.spacing ||
+            frame.wheel_dist != newest.wheel_dist || frame.frame_id != newest.frame_id) continue;
+        indices[count] = i;
+        shift[count] = speed_mps * (age - a_newest);
+        ++count;
     }
-    if (usable.empty()) {
-        // 最新帧自身也超龄（极端情况）：仍输出它，由调用方的 fresh() 判据处理
-        usable.push_back(&newest);
-    }
+    if (count <= 1) return passthrough();
 
-    // ---- 退化路径：无车速 / 单帧 / 关闭融合 -> 直通最新帧 ----
-    // 无车速时位置无法对齐，强行融合等于把不同位置的路面混在一起，比不融更坏
-    const bool can_align = has_speed && std::isfinite(speed_mps) && speed_mps > 0.0;
-    if (!can_align || params_.frames <= 1 || usable.size() <= 1) {
-        out = newest.frame;
-        last_used_frames_ = 1;
-        return true;
+    // 只复用完全相同的融合输入。仍逐拍检查帧龄、几何和位移，绝不复用控制输出。
+    if (cache_valid_ && count == last_used_frames_ && indices == cached_indices_ &&
+        shift == cached_shift_ && params_.max_dispersion_m == cached_dispersion_limit_) {
+        return &fused_;
     }
-
-    // ---- 融合路径：全部换算到最新帧坐标系后按格取中位数 ----
-    out = newest.frame;   // 先继承元信息（stamp/spacing/wheel_dist/preview_dist）
-    const std::size_t cells = newest.frame.left.size();
-    const double spacing = static_cast<double>(newest.frame.spacing);
-    if (!(spacing > 0.0)) {   // 几何非法：直通，交给上游校验
-        last_used_frames_ = 1;
-        return true;
-    }
-
+    clear_result();
+    const double spacing = newest.spacing;
+    const std::size_t cells = newest.left.size();
+    auto& out = fused_;
+    out.stamp_sec = newest.stamp_sec;
+    out.frame_id = newest.frame_id;
+    out.spacing = newest.spacing;
+    out.wheel_dist = newest.wheel_dist;
+    out.preview_dist = newest.preview_dist;
     out.left.reset(cells);
     out.right.reset(cells);
-
-    // 各帧相对最新帧的坐标平移量：旧帧看到的同一特征在更前方，
-    // 平移量 = 车速 × (帧龄_i - 帧龄_最新) >= 0
-    std::array<double, kMaxFrames> shift{};
-    for (std::size_t k = 0; k < usable.size(); ++k) {
-        const double age = std::max(0.0, now_sec - usable[k]->stamp_sec);
-        shift[k] = speed_mps * (age - a_newest);
-    }
+    std::array<const suspension_preview_v2::RoadProfileFrame*, kMaxFrames> usable{};
+    for (std::size_t k = 0; k < count; ++k) usable[k] = &buf_[indices[k]];
 
     std::array<double, kMaxFrames> samples{};
     double dispersion_sum = 0.0;
@@ -85,8 +83,8 @@ bool TemporalProfileFuser::fuse(double now_sec, bool has_speed, double speed_mps
         for (std::size_t j = 0; j < cells; ++j) {
             const double x_newest = static_cast<double>(j) * spacing;
             std::size_t n = 0;
-            for (std::size_t k = 0; k < usable.size(); ++k) {
-                const auto& lane = left ? usable[k]->frame.left : usable[k]->frame.right;
+            for (std::size_t k = 0; k < count; ++k) {
+                const auto& lane = left ? usable[k]->left : usable[k]->right;
                 double h = 0.0;
                 bool interp = false;
                 // 第 k 帧里的对应坐标 = 最新系坐标 + 该帧的平移量
@@ -102,7 +100,16 @@ bool TemporalProfileFuser::fuse(double now_sec, bool has_speed, double speed_mps
                 continue;
             }
 
-            std::sort(samples.begin(), samples.begin() + static_cast<long>(n));
+            // 常用的两帧、三帧窗口只需 1 或 3 次比较。
+            if (n <= 3) {
+                if (samples[1] < samples[0]) std::swap(samples[0], samples[1]);
+                if (n == 3 && samples[2] < samples[1]) {
+                    std::swap(samples[1], samples[2]);
+                    if (samples[1] < samples[0]) std::swap(samples[0], samples[1]);
+                }
+            } else {
+                std::sort(samples.begin(), samples.begin() + static_cast<long>(n));
+            }
             const double lo = samples[0];
             const double hi = samples[static_cast<std::size_t>(n - 1)];
             const double dispersion = hi - lo;
@@ -125,11 +132,15 @@ bool TemporalProfileFuser::fuse(double now_sec, bool has_speed, double speed_mps
     fuse_lane(out.left, true);
     fuse_lane(out.right, false);
 
-    last_used_frames_ = usable.size();
+    last_used_frames_ = count;
     last_mean_dispersion_mm_ = (dispersion_count > 0)
         ? 1000.0 * dispersion_sum / static_cast<double>(dispersion_count)
         : 0.0;
-    return true;
+    cached_indices_ = indices;
+    cached_shift_ = shift;
+    cached_dispersion_limit_ = params_.max_dispersion_m;
+    cache_valid_ = true;
+    return &fused_;
 }
 
 }  // namespace suspension_control_v3
