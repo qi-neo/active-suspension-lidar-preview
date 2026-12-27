@@ -6,6 +6,7 @@
 #include <thread>
 
 #include <fcntl.h>
+#include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -63,8 +64,9 @@ bool SerialPort::open(const std::string& device, int baud_rate) {
     device_ = device;
     last_error_.clear();
 
-    // 阻塞模式打开（不用 O_NDELAY，避免部分写静默丢失）
-    fd_ = ::open(device.c_str(), O_RDWR | O_NOCTTY);
+    // 非阻塞模式才能在发送队列拥塞时检查截止时间。write_all 负责续写短写。
+    baud_rate_ = is_baud_supported(baud_rate) ? baud_rate : 115200;
+    fd_ = ::open(device.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
     if (fd_ < 0) {
         last_error_ = std::string("open 失败: ") + std::strerror(errno) +
                       "（请确认设备存在，并将用户加入 dialout 组）";
@@ -87,7 +89,7 @@ bool SerialPort::open(const std::string& device, int baud_rate) {
     tty.c_cc[VMIN] = 0;
     tty.c_cc[VTIME] = 5;
 
-    const speed_t spd = to_speed(baud_rate);
+    const speed_t spd = to_speed(baud_rate_);
     ::cfsetispeed(&tty, spd);
     ::cfsetospeed(&tty, spd);
 
@@ -112,22 +114,39 @@ bool SerialPort::write_all(const uint8_t* data, std::size_t len) {
         last_error_ = "串口未打开";
         return false;
     }
+    if (len == 0) return true;
+    // 8N1 每字节 10 bit，按帧长和波特率给足传输时间，另留 100 ms 调度余量。
+    // 写入和排空共用一个单调时钟截止时间；持续 EAGAIN / 零进展都不能无限循环。
+    using Clock = std::chrono::steady_clock;
+    const auto budget = std::chrono::duration<double>(0.1 + 10.0 * len / baud_rate_);
+    const auto start = Clock::now();
     std::size_t off = 0;
-    while (off < len) {
-        const ssize_t w = ::write(fd_, data + off, len - off);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    while (Clock::now() - start < budget) {
+        if (off < len) {
+            const ssize_t w = ::write(fd_, data + off, len - off);
+            if (w > 0) {
+                off += static_cast<std::size_t>(w);
                 continue;
             }
-            last_error_ = std::string("write 失败: ") + std::strerror(errno);
-            return false;
+            if (w < 0 && errno == EINTR) continue;
+            if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                last_error_ = std::string("write 失败: ") + std::strerror(errno);
+                return false;
+            }
+        } else {
+            // tcdrain 没有超时参数。使用目标平台的 TIOCOUTQ 检查系统发送队列。
+            int pending = 0;
+            if (::ioctl(fd_, TIOCOUTQ, &pending) < 0) {
+                if (errno == EINTR) continue;
+                last_error_ = std::string("查询发送队列失败: ") + std::strerror(errno);
+                return false;
+            }
+            if (pending == 0) return true;
         }
-        off += static_cast<std::size_t>(w);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    ::tcdrain(fd_);
-    return true;
+    last_error_ = off == len ? "串口发送队列排空超时" : "串口写入超时";
+    return false;
 }
 
 }  // namespace suspension_preview_v2

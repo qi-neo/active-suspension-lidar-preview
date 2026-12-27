@@ -25,6 +25,7 @@
 #include "suspension_preview_v2/height_calibration.hpp"
 #include "suspension_preview_v2/p0_board_link.hpp"
 #include "suspension_preview_v2/protocol.hpp"
+#include "suspension_preview_v2/serial_port.hpp"
 
 using suspension_preview_v2::CalibPoint;
 using suspension_preview_v2::HeightCalibration;
@@ -183,7 +184,27 @@ int main() {
     check(!link2.last_error().empty(), "失败时 last_error 应非空");
     link2.disconnect();
 
+    // 6) 板端不再读取。填满 PTY 后必须报告超时，不能卡在 write 或排空等待中。
+    suspension_preview_v2::SerialPort port;
+    const bool opened = port.open(slave_path, 115200);
+    check(opened, "拥塞测试串口应能打开");
+    if (opened) {
+        std::array<uint8_t, 4096> block{};
+        const auto start = std::chrono::steady_clock::now();
+        bool blocked = false;
+        for (int i = 0; i < 64; ++i) {
+            if (!port.write_all(block.data(), block.size())) {
+                blocked = true;
+                break;
+            }
+        }
+        check(blocked && port.last_error().find("超时") != std::string::npos,
+              "对端停止读取时应报告发送超时");
+        check(std::chrono::steady_clock::now() - start < std::chrono::seconds(3),
+              "串口拥塞时应在有限时间内返回");
+    }
     ::close(master);
+    port.close();
 
     std::printf("\n----------------------------------------\n");
     if (g_fails == 0) {

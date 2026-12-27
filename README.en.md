@@ -435,7 +435,7 @@ The prototype has only **two data links** (one USB serial via CH340, one UART) p
 |------|----------|-----------|----------|----------------|--------|
 | Board ↔ UniLiDAR L1 | **USB (via CH340 adapter)** | **TTL UART → USB** | private / MavLink frames | `/dev/ttyUSB0`, **2,000,000 bps**; needs `dialout` | see Ethernet UDP alternative below |
 | L1 power | DC | 6 W (**confirm voltage on the cable label**; not published on the vendor page) | — | isolate from actuator power, add reverse-polarity + TVS protection | `hardware/sensors-interface/` |
-| Board ↔ actuator controller | UART (40-pin **pin 8 TXD / pin 10 RXD** = `/dev/ttyS0`) | **3.3 V TTL** | custom `0xAA55` frame | 115200 8N1 (up to 921600); raw mode, no hardware flow control, write-all + `tcdrain` | `serial_port` / `baud_rate` |
+| Board ↔ actuator controller | UART (40-pin **pin 8 TXD / pin 10 RXD** = `/dev/ttyS0`) | **3.3 V TTL** | custom `0xAA55` frame | 115200 8N1 (up to 921600); raw mode, no hardware flow control, bounded write-all and TX queue check (`TIOCOUTQ`) | `serial_port` / `baud_rate` |
 | Actuator controller ↔ 4 × **RDS3115 mg** | 3-pin JR plug (red VCC / black GND / yellow PWM) | PWM pulse width | **500~2500 µs, neutral 1500 µs, 50~330 Hz** | order `0=front-left 1=front-right 2=rear-left 3=rear-right` | wrapped under `ISuspensionDriver` |
 | Servo power | DC | 5 V / 6.8 V | — | stall **2.5 A per channel**, budget ≥10 A for four, **isolate from logic power** | — |
 
