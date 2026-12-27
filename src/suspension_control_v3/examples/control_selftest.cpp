@@ -56,6 +56,7 @@
 #include "suspension_control_v3/msg_convert.hpp"
 #include "suspension_control_v3/temporal_fuser.hpp"
 #include "suspension_control_v3/param_check.hpp"
+#include "suspension_control_v3/profile_sampling.hpp"
 #include "suspension_control_v3/realtime.hpp"
 
 // 让 FIR 的"时间步长折算成距离"恰好等于剖面格距的车速：
@@ -3712,6 +3713,86 @@ void test_command_recovery() {
     }
 }
 
+void test_input_freshness() {
+    section("45. 采集时间、异常数据和复位");
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    LoopFixture fx;
+    fx.advance(3.0);
+    fx.loop.submit_speed(2.0, fx.t - 1.0);
+    fx.advance(0.01);
+    check(fx.loop.status().speed_mps == 0.0, "晚到的过期里程计不能重新生效");
+    fx.loop.submit_speed(3.0, fx.t);
+    fx.loop.submit_speed(5.0, fx.t - 0.1);
+    fx.advance(0.01);
+    check(fx.loop.status().speed_mps == 3.0, "乱序速度不能覆盖较新读数");
+    fx.loop.submit_speed(-1.0, fx.t);
+    fx.loop.submit_speed(3.0, fx.t - 0.01);
+    fx.advance(0.01);
+    check(fx.loop.status().speed_mps == 0.0 && fx.loop.status().lookahead_m == 1.0,
+          "倒档立即撤销旧车速并回退固定距离");
+    fx.loop.submit_speed(3.0, fx.t + 5.0);
+    fx.advance(0.01);
+    check(fx.loop.status().speed_mps == 0.0, "过度超前的速度无效");
+    fx.loop.submit_speed(3.0, fx.t);
+    fx.loop.submit_speed(nan, fx.t);
+    fx.advance(0.01);
+    check(fx.loop.status().speed_mps == 0.0, "异常速度不能保留前进读数");
+
+    std::vector<ObstacleAhead> obs{{0.5, 0.3, 0.3}};
+    fx.loop.submit_obstacles(obs, fx.t - 0.3);
+    fx.advance(0.01);
+    check(fx.loop.status().obstacle_count == 0, "延迟超过剖面有效期的障碍快照无效");
+    fx.loop.submit_obstacles(obs, fx.t);
+    fx.loop.submit_obstacles({}, fx.t - 0.05);
+    fx.advance(0.01);
+    check(fx.loop.status().obstacle_count == 1, "乱序空包不能清除新快照");
+    fx.loop.request_estop("test");
+    fx.advance(0.25);
+    check(fx.loop.status().obstacle_count == 0 && fx.loop.status().nearest_obstacle_m < 0,
+          "急停时也要淘汰断流障碍");
+    fx.loop.submit_obstacles(obs, fx.t);
+    fx.advance(0.01);
+    fx.loop.clear_estop();
+    check(fx.loop.request_reset() && fx.loop.status().obstacle_count == 0 &&
+              !fx.loop.status().attitude_accepted,
+          "复位清空语义预瞄与姿态状态");
+    fx.advance(0.01);
+    check(fx.loop.status().obstacle_count == 0, "复位不沿用旧快照");
+
+    RoadProfileValidator val(ValidatorParams{});
+    auto bad = make_frame(1.0);
+    bad.left.valid.clear();
+    check(val.validate(bad, 1.0).reason == RejectReason::kLengthMismatch,
+          "在读掩码前拒绝长度不符的轮迹");
+    check(!val.validate(make_frame(nan), 1.0).ok && !val.validate(make_frame(1.0), nan).ok,
+          "非有限采集时间和时钟均应拒绝");
+    check(val.validate(make_frame(2.0), 2.0).ok && !val.fresh(1.0), "时钟回跳后未来帧无效");
+    Attitude att;
+    att.valid = true;
+    att.stamp_sec = nan;
+    check(!fx.loop.submit_attitude(att, fx.t), "非有限姿态时间戳无效");
+    double roll = 0.0, pitch = 0.0;
+    check(!imu_roll_pitch(0, 0, 0, 0, roll, pitch) && !imu_roll_pitch(nan, 0, 0, 1, roll, pitch),
+          "零或非有限四元数不能当水平姿态");
+    check(imu_roll_pitch(2 * std::sin(0.1), 0, 0, 2 * std::cos(0.1), roll, pitch) &&
+              std::fabs(roll - 0.2) < 1e-12, "非单位四元数须先归一化");
+    bool interp = false;
+    double h = 0;
+    const auto frame = make_frame(2.0);
+    check(!sample_lane(frame.left, nan, frame.spacing, h, interp) &&
+              sample_lane(frame.left, 1e100, frame.spacing, h, interp),
+          "取样应拒绝非有限距离，巨大有限距离回退到边界");
+
+    fx.advance(3.0, 0.0, 0.0, 0.0, 0.02);
+    check(fx.loop.status().fused_frames > 0, "闭环应有新鲜剖面");
+    att.stamp_sec = fx.t + 0.25;
+    fx.loop.submit_attitude(att, att.stamp_sec);
+    const auto& st = fx.loop.step(att.stamp_sec, 0.005);
+    check(st.state == ControlState::kBalancing && st.fused_frames == 0 &&
+              st.output.feedforward_mm == std::array<double, 4>{},
+          "降级去抖期间也不可使用过期剖面做前馈");
+}
+
 void test_async_command_sink() {
     section("41. 异步命令通道：不阻塞 / 合并 / 重试 / 急停优先");
     auto drv = std::make_shared<AsyncProbeDriver>();
@@ -3912,6 +3993,7 @@ int main() {
     test_loop_nonblocking_downlink();
     test_realtime_setup();
     test_command_recovery();
+    test_input_freshness();
 
     std::printf("\n----------------------------------------\n");
     std::printf("检查项 %d，失败 %d -> %s\n", g_checks, g_failed,

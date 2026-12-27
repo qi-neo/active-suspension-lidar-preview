@@ -18,10 +18,13 @@ inline bool sample_lane(const suspension_preview_v2::LaneProfile& lane,
                         double lookahead_m, double spacing, double& height_m,
                         bool& interpolated) {
     interpolated = false;
-    if (lane.empty() || spacing <= 0.0) return false;
+    if (lane.empty() || lane.valid.size() != lane.size() || !(spacing > 0.0)) return false;
 
     const long cells = static_cast<long>(lane.size());
-    const double pos = lookahead_m / spacing;   // 连续格坐标（格 = 5 cm）
+    const double raw_pos = lookahead_m / spacing;
+    if (!std::isfinite(raw_pos)) return false;
+    // 插值区间外走最近有效格回退。先限制范围，防止异常车速导致浮点转 long 越界。
+    const double pos = std::clamp(raw_pos, -1.0, static_cast<double>(cells));
 
     // 1) 括号格线性插值。路面高程在格间连续变化是合理假设；直接取最近格
     //    等于把 5 cm 量化引进前馈，车辆前进时形成台阶式的行程指令。

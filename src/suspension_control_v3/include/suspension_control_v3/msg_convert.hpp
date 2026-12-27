@@ -37,6 +37,15 @@ inline void quaternion_to_roll_pitch(double x, double y, double z, double w,
     pitch_rad = std::asin(std::max(-1.0, std::min(1.0, sin_pitch)));
 }
 
+// ROS 入口先检查并归一化。零四元数不是水平姿态。
+inline bool imu_roll_pitch(double x, double y, double z, double w,
+                           double& roll_rad, double& pitch_rad) {
+    const double norm = std::sqrt(x * x + y * y + z * z + w * w);
+    if (!std::isfinite(norm) || norm < 1e-9) return false;
+    quaternion_to_roll_pitch(x / norm, y / norm, z / norm, w / norm, roll_rad, pitch_rad);
+    return true;
+}
+
 // 把 RoadProfile 消息的字段拼成内部 RoadProfileFrame。
 //
 // 长度规则（与节点原先的行为一致）：

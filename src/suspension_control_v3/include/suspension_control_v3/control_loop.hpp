@@ -12,6 +12,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <vector>
 
 #include "suspension_control_v3/command_sink.hpp"
 #include "suspension_control_v3/controller.hpp"
@@ -168,10 +170,10 @@ public:
     // 提交一次姿态；返回 false 表示被拒绝
     virtual bool submit_attitude(const Attitude& attitude, double now_sec) = 0;
 
-    // 提交一次车速读数 (m/s)。非有限值或负值（倒档）被忽略。
+    // 提交一次车速读数 (m/s)。按采集时刻排序，非有限值或倒档使旧车速失效。
     // 过期（超过 ControlLoopParams::speed_timeout_s）后前馈自动退回
     // 固定取样距离，不需要调用方显式清除
-    virtual void submit_speed(double speed_mps, double now_sec) = 0;
+    virtual void submit_speed(double speed_mps, double stamp_sec) = 0;
 
     // 推进一个控制周期
     virtual const ControlLoopStatus& step(double now_sec, double dt) = 0;
@@ -206,13 +208,15 @@ public:
     ValidationResult submit_profile(const suspension_preview_v2::RoadProfileFrame& frame,
                                     double now_sec) override;
     bool submit_attitude(const Attitude& attitude, double now_sec) override;
-    void submit_speed(double speed_mps, double now_sec) override;
+    void submit_speed(double speed_mps, double stamp_sec) override;
     const ControlLoopStatus& step(double now_sec, double dt) override;
 
     // 提交一包前方非地面障碍物（语义预瞄，来自 /suspension/road_obstacles）。
     // 整包替换而不是逐条累计：障碍物是"当前视野"的快照，不像剖面那样需要
     // 跨帧保留。传空列表表示"视野内无障碍"（不是"未订阅"）
-    void submit_obstacles(std::vector<ObstacleAhead> obstacles);
+    // 与剖面共用 max_age_ms。无时间戳的离线调用从下一拍开始计时。
+    void submit_obstacles(std::vector<ObstacleAhead> obstacles,
+                          std::optional<double> stamp_sec = std::nullopt);
 
     // 提交作动器实际位置（来自外部话题，例如作动器 MCU 桥接节点发布）。
     // 与驱动轮询互补：话题新鲜时优先用它。整包替换，非有限值被忽略——
@@ -270,6 +274,7 @@ private:
     // 但对诊断是有区别的
     std::vector<ObstacleAhead> obstacles_;
     bool has_obstacles_{false};
+    std::optional<double> obstacle_stamp_sec_;
 
     // 位置反馈来源二：外部话题上报的四轮实际位置。与驱动轮询互补：
     // 话题新鲜时优先用它（发布者通常比轮询更接近硬件），否则退回驱动轮询
@@ -300,11 +305,10 @@ private:
     bool retry_command_{false};
     double last_estop_attempt_sec_{-1.0e9};
 
-    // 车速：保存最后一次有效读数及其时刻，过期判定在 step() 里做
+    // 车速：保留最新采集时间，防止晚到的旧帧覆盖倒档，过期判定在 step() 里做
     // （用控制环自己的时钟，而不是数据到达时刻，避免两个时钟漂移）
-    bool has_speed_{false};
+    std::optional<double> speed_stamp_sec_;
     double speed_mps_{0.0};
-    double speed_stamp_sec_{0.0};
 
     suspension_preview_v2::SuspensionMode last_mode_{
         suspension_preview_v2::SuspensionMode::Passive};

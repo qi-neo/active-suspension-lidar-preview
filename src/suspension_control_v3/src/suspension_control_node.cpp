@@ -10,6 +10,7 @@
 #include <nav_msgs/msg/odometry.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 #include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/header.hpp>
 #include <std_msgs/msg/int32_multi_array.hpp>
 
 #include <suspension_preview_v2/msg/road_obstacles.hpp>
@@ -63,7 +64,7 @@ public:
         imu_sub_ = create_subscription<sensor_msgs::msg::Imu>(
             imu_topic_, rclcpp::SensorDataQoS(),
             std::bind(&SuspensionControlNode::on_imu, this, std::placeholders::_1));
-        if (use_speed_adaptive_lookahead_) {
+        if (use_speed_adaptive_lookahead_ && assume_speed_mps_ <= 0.0) {
             speed_sub_ = create_subscription<nav_msgs::msg::Odometry>(
                 speed_topic_, rclcpp::SensorDataQoS(),
                 std::bind(&SuspensionControlNode::on_odom, this, std::placeholders::_1));
@@ -487,11 +488,15 @@ private:
         }
     }
 
+    static double stamp_seconds(const std_msgs::msg::Header& header) {
+        return static_cast<double>(header.stamp.sec) +
+               static_cast<double>(header.stamp.nanosec) * 1e-9;
+    }
+
     void on_profile(const suspension_preview_v2::msg::RoadProfile::SharedPtr msg) {
         suspension_preview_v2::RoadProfileFrame frame;
         const bool ok = suspension_control_v3::road_profile_from_fields(
-            static_cast<double>(msg->header.stamp.sec) +
-                static_cast<double>(msg->header.stamp.nanosec) * 1e-9,
+            stamp_seconds(msg->header),
             msg->header.frame_id, msg->spacing, msg->wheel_dist, msg->preview_dist,
             msg->left_height, msg->left_valid, msg->right_height, msg->right_valid,
             frame);
@@ -511,12 +516,12 @@ private:
 
     void on_imu(const sensor_msgs::msg::Imu::SharedPtr msg) {
         suspension_control_v3::Attitude a;
-        a.valid = true;
-        a.stamp_sec = static_cast<double>(msg->header.stamp.sec) +
-                      static_cast<double>(msg->header.stamp.nanosec) * 1e-9;
+        a.stamp_sec = stamp_seconds(msg->header);
         const auto& q = msg->orientation;
-        suspension_control_v3::quaternion_to_roll_pitch(
-            q.x, q.y, q.z, q.w, a.roll_rad, a.pitch_rad);
+        a.valid = msg->orientation_covariance[0] != -1.0 &&
+                  msg->angular_velocity_covariance[0] != -1.0 &&
+                  suspension_control_v3::imu_roll_pitch(
+                      q.x, q.y, q.z, q.w, a.roll_rad, a.pitch_rad);
         a.roll_rate = msg->angular_velocity.x;
         a.pitch_rate = msg->angular_velocity.y;
         loop_->submit_attitude(a, now().seconds());
@@ -554,13 +559,12 @@ private:
             a.height_m = static_cast<double>(o.height_m);
             obs.push_back(a);
         }
-        loop_->submit_obstacles(std::move(obs));
+        loop_->submit_obstacles(std::move(obs), stamp_seconds(msg->header));
     }
 
-    // 车速只取前向分量。倒档（负值）由 submit_speed 内部忽略：
-    // 预瞄取样对前进方向有意义，倒档时按前进距离取样会取到车身侧后方
+    // 使用里程计采集时刻，排队延迟不能给旧速度续期。倒档时停用车速补偿。
     void on_odom(const nav_msgs::msg::Odometry::SharedPtr msg) {
-        loop_->submit_speed(msg->twist.twist.linear.x, now().seconds());
+        loop_->submit_speed(msg->twist.twist.linear.x, stamp_seconds(msg->header));
     }
 
     void on_tick() {
